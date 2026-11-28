@@ -32,13 +32,15 @@ Created on Sat Apr 14 15:47:29 2018
 import sys
 import os
 import os.path as op
+import re
 import pickle
 import pandas as pd
 import numpy as np
 from sklearn.metrics.pairwise import cosine_distances, cosine_similarity
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
 from sklearn.cluster import KMeans
-from sklearn.preprocessing import LabelEncoder, MinMaxScaler
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, BaggingClassifier
 from sklearn.multiclass import OneVsRestClassifier
 from sklearn.tree import DecisionTreeClassifier
@@ -51,6 +53,12 @@ from sklearn.naive_bayes import GaussianNB
 scripts_dir = op.join(os.getcwd(), 'scripts')
 sys.path.append(scripts_dir)
 from scripts.gen_utils_text import *
+
+
+# Fixed class ids. Every probability array in this script uses these columns,
+# so the meaning of column 0/1/2 never depends on which labels happen to exist.
+CLASS_IDS = {'irrelevant': 0, 'relevant': 1, 'borderline': 2}
+N_CLASSES = len(CLASS_IDS)
 
 
 def min_max_normalize(x):
@@ -82,12 +90,16 @@ def load_data_and_clusters(config):
 
 def label_articles(data, relevant_clusters, irrelevant_clusters, borderline_clusters):
     data['label'] = 'unknown'  # Default label
+    cluster_str = data['cluster'].astype(str)
     for cluster in relevant_clusters:
-        data.loc[data.index[data.cluster == cluster], 'label'] = 'relevant'
+        data.loc[cluster_str == cluster, 'label'] = 'relevant'
     for cluster in irrelevant_clusters:
-        data.loc[data.index[data.cluster == cluster], 'label'] = 'irrelevant'
+        data.loc[cluster_str == cluster, 'label'] = 'irrelevant'
     for cluster in borderline_clusters:
-        data.loc[data.index[data.cluster == cluster], 'label'] = 'borderline'
+        data.loc[cluster_str == cluster, 'label'] = 'borderline'
+    
+    print("Training labels from your cluster review:")
+    print(data['label'].value_counts().to_string())
     return data
 
 def prepare_features(data, doc_term_mat_xfm, group_centroids, normalized_coherences, relevant_clusters):
@@ -100,9 +112,13 @@ def prepare_features(data, doc_term_mat_xfm, group_centroids, normalized_coheren
     # Add similarity to relevant clusters feature
     relevant_indices = data[data['cluster'].astype(str).isin(relevant_clusters)].index
     
-    relevant_vectors = doc_term_mat_xfm[relevant_indices]
-    similarities = cosine_similarity(doc_term_mat_xfm, relevant_vectors)
-    max_similarities = similarities.max(axis=1)
+    if len(relevant_indices) > 0:
+        relevant_vectors = doc_term_mat_xfm[relevant_indices]
+        similarities = cosine_similarity(doc_term_mat_xfm, relevant_vectors)
+        max_similarities = similarities.max(axis=1)
+    else:
+        print("Warning: no clusters were marked Relevant (R); similarity-to-relevant feature set to 0.")
+        max_similarities = np.zeros(doc_term_mat_xfm.shape[0])
     
     features = np.hstack([
         doc_term_mat_xfm, 
@@ -110,20 +126,40 @@ def prepare_features(data, doc_term_mat_xfm, group_centroids, normalized_coheren
         max_similarities.reshape(-1, 1)
     ])
     
-    labels = data['label'].map({'relevant': 1, 'irrelevant': 0, 'borderline': 2, 'unknown': -1})
+    # Explicit mapping (a LabelEncoder sorts alphabetically, which scrambled the
+    # probability columns relative to how combine_predictions reads them)
+    labels = data['label'].map(CLASS_IDS).fillna(-1).astype(int).values
+    known_mask = (labels != -1)
     
-    le = LabelEncoder()
-    labels = le.fit_transform(data['label'])
-    
-    # Filter out unknown labels
-    known_mask = data['label'] != 'unknown'
-    features_known = features[known_mask]
-    labels_known = labels[known_mask]
-    
-    return features, labels, features_known, labels_known, le
+    return features, labels, known_mask
 
 
-def train_multiple_classifiers(features, labels, random_state_clf, n_splits=5, n_estimators=10, max_samples=0.8, max_features=0.8):
+def predict_proba_fixed(model, X):
+    """predict_proba with columns always in CLASS_IDS order (missing classes = 0)."""
+    proba = np.zeros((X.shape[0], N_CLASSES))
+    proba[:, model.classes_.astype(int)] = model.predict_proba(X)
+    return proba
+
+
+def build_model(name, classifier, random_state_clf, n_estimators, max_samples, max_features):
+    """Fresh (unfitted) model; everything except LogisticRegression is bagged."""
+    if name == 'lr':
+        return clone(classifier)
+    return BaggingClassifier(
+        estimator=clone(classifier),
+        n_estimators=n_estimators,
+        max_samples=max_samples,
+        max_features=max_features,
+        random_state=random_state_clf
+    )
+
+
+def train_multiple_classifiers(features, labels, known_mask, random_state_clf, n_splits=5, n_estimators=10, max_samples=0.8, max_features=0.8):
+    """
+    Returns one (n_articles x 3) probability array per classifier:
+    - articles with a cluster label get out-of-fold predictions (never predicted by a model trained on them)
+    - articles without a label get predictions from a model trained on all labeled articles
+    """
     classifiers = [
         ('rf', RandomForestClassifier(n_estimators=100, random_state=random_state_clf)),
         ('gb', GradientBoostingClassifier(n_estimators=100, random_state=random_state_clf)),
@@ -136,37 +172,34 @@ def train_multiple_classifiers(features, labels, random_state_clf, n_splits=5, n
     
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state_clf)
     
+    known_idx = np.where(known_mask)[0]
+    unknown_idx = np.where(~known_mask)[0]
+    X_known, y_known = features[known_idx], labels[known_idx]
+    
     all_predictions = []
     f1_scores = []
     for name, classifier in classifiers:
-        predictions = np.zeros((len(features), len(np.unique(labels))))
+        predictions = np.zeros((len(features), N_CLASSES))
         all_y_test = []
         all_y_pred = []
         
-        for train_index, test_index in skf.split(features, labels):
-            X_train, X_test = features[train_index], features[test_index]
-            y_train, y_test = labels[train_index], labels[test_index]
+        for train_index, test_index in skf.split(X_known, y_known):
+            X_train, X_test = X_known[train_index], X_known[test_index]
+            y_train, y_test = y_known[train_index], y_known[test_index]
             
-            if name == 'lr':
-                # LogisticRegression doesn't need bagging
-                classifier.fit(X_train, y_train)
-                fold_pred = classifier.predict_proba(X_test)
-                y_pred = classifier.predict(X_test)
-            else:
-                bagging_clf = BaggingClassifier(
-                    estimator=classifier,
-                    n_estimators=n_estimators,
-                    max_samples=max_samples,
-                    max_features=max_features,
-                    random_state=random_state_clf
-                )
-                bagging_clf.fit(X_train, y_train)
-                fold_pred = bagging_clf.predict_proba(X_test)
-                y_pred = bagging_clf.predict(X_test)
+            model = build_model(name, classifier, random_state_clf, n_estimators, max_samples, max_features)
+            model.fit(X_train, y_train)
             
-            predictions[test_index] = fold_pred
+            # Place fold predictions at the articles' real row positions
+            predictions[known_idx[test_index]] = predict_proba_fixed(model, X_test)
             all_y_test.extend(y_test)
-            all_y_pred.extend(y_pred)
+            all_y_pred.extend(model.predict(X_test))
+        
+        # Articles in clusters you didn't label: train on all labeled articles, then predict
+        if len(unknown_idx) > 0:
+            model = build_model(name, classifier, random_state_clf, n_estimators, max_samples, max_features)
+            model.fit(X_known, y_known)
+            predictions[unknown_idx] = predict_proba_fixed(model, features[unknown_idx])
         
         # Calculate and print performance metrics
         accuracy = accuracy_score(all_y_test, all_y_pred)
@@ -194,21 +227,12 @@ def combine_predictions(all_predictions, features, group_centroids, normalized_c
     # Weighted average of predictions
     weighted_predictions = np.average(all_predictions, axis=0, weights=weights)
     
-    # Create a DataFrame with the weighted predictions
+    # Every row already holds a prediction (see train_multiple_classifiers)
     prediction_df = pd.DataFrame(index=range(doc_term_mat_xfm.shape[0]))
+    prediction_df['prob_irrelevant'] = weighted_predictions[:, CLASS_IDS['irrelevant']]
+    prediction_df['prob_relevant'] = weighted_predictions[:, CLASS_IDS['relevant']]
+    prediction_df['prob_borderline'] = weighted_predictions[:, CLASS_IDS['borderline']]
     
-    # Initialize columns with zeros
-    prediction_df['prob_irrelevant'] = 0
-    prediction_df['prob_relevant'] = 0
-    prediction_df['prob_borderline'] = 0
-    
-    # Fill in predictions for known samples
-    known_indices = np.where(np.any(weighted_predictions != 0, axis=1))[0]
-    prediction_df.loc[known_indices, 'prob_irrelevant'] = weighted_predictions[known_indices, 0]
-    prediction_df.loc[known_indices, 'prob_relevant'] = weighted_predictions[known_indices, 1]
-    prediction_df.loc[known_indices, 'prob_borderline'] = weighted_predictions[known_indices, 2]
-    
-    # The rest of the function remains the same...
     prediction_df['classifier_score'] = prediction_df['prob_relevant'] - prediction_df['prob_irrelevant']
     
     # Add distance to nearest irrelevant centroid and its coherence
@@ -222,14 +246,20 @@ def combine_predictions(all_predictions, features, group_centroids, normalized_c
         prediction_df.loc[mask, 'sim_to_nearest_irrelevant_centroid'] = sims[mask]
         prediction_df.loc[mask, 'nearest_irrelevant_centroid_coherence'] = normalized_coherences.get(cluster_id, 0)
     
+    # No irrelevant clusters -> no penalty (instead of -inf -> NaN)
+    prediction_df['sim_to_nearest_irrelevant_centroid'] = prediction_df['sim_to_nearest_irrelevant_centroid'].replace(-np.inf, 0)
+    
+    # Negative similarity ** (1/8) is NaN, which used to zero out final_score and push
+    # articles that are *unlike* every irrelevant cluster into 'Irrelevant'. Clip at 0.
+    irrelevant_penalty = (
+        prediction_df['sim_to_nearest_irrelevant_centroid'].clip(lower=0) *
+        prediction_df['nearest_irrelevant_centroid_coherence']
+    )**(1/8)
+    
     # Calculate final score
     prediction_df['final_score'] = (
         min_max_normalize(prediction_df['classifier_score']) * 0.5 +
-        min_max_normalize(
-            prediction_df['prob_relevant'] - 
-            (prediction_df['sim_to_nearest_irrelevant_centroid'] * 
-             prediction_df['nearest_irrelevant_centroid_coherence'])**(1/8)
-        ) * 0.5
+        min_max_normalize(prediction_df['prob_relevant'] - irrelevant_penalty) * 0.5
     )
     
     # Handle any potential NaN values in the final_score
@@ -285,7 +315,7 @@ def export_categorized_data(categorized_data, config):
     None
     """
     output_file = normalize_path(config.get('categorized_data_file', './data/text_analysis/categorized_articles.csv'))
-    use_search_query = config.get('use_search_query', False)
+    use_search_query = config_bool(config, 'use_search_query', False)
     
     # Select the required columns
     columns_to_export = [
@@ -306,15 +336,19 @@ def export_categorized_data(categorized_data, config):
     # Process search query if enabled in config
     if use_search_query:
         search_query_file = normalize_path(config.get('search_query_file', './search_query.txt'))
-        processed_terms = process_search_terms(search_query_file)
+        query_blocks = process_search_terms(search_query_file)
+    
+    query_overrides = 0
     
     # Add a new column for user judgment and prepopulate based on category and final_score
     def assign_judgment(row):
+        nonlocal query_overrides
         if row['category'] == 'Irrelevant':
             if use_search_query:
-                article_text = f"{row['title']} {row['journal']} {row['abstract']} {row['keywords']}"
-                if article_matches_query(article_text, processed_terms):
-                    return 'K'  # Change to 'Keep' if it matches any search term
+                article_text = f"{row['title']} {row['journal']} {row['orig_abstract']} {row['keywords']}"
+                if article_matches_query(article_text, query_blocks):
+                    query_overrides += 1
+                    return 'K'  # Keep if the title/abstract/keywords satisfy the full search query
             return 'D'
         elif row['category'] == 'Relevant':
             return 'K'
@@ -338,7 +372,7 @@ def export_categorized_data(categorized_data, config):
     print("- 'D' for Borderline cases with final_score below the median")
     print("- 'K' for Borderline cases with final_score above or equal to the median")
     if use_search_query:
-        print("- 'K' for Irrelevant cases that match the search query")
+        print(f"- 'K' for Irrelevant cases that satisfy the full search query ({query_overrides} articles)")
 
 
 def get_user_defined_clusters(config):
@@ -421,31 +455,58 @@ def combine_data_and_predictions(data, categorized_data):
     return combined_df
 
 
+def term_to_regex(term):
+    """
+    One search term/phrase -> regex.
+    - must start at a word boundary (so 'IGT' no longer matches inside other words)
+    - '*' is a wildcard for the rest of a word ('addict*' -> addict, addiction, addicts)
+    - spaces/hyphens inside a phrase match either ('Expectation Valence' ~ 'Expectation-Valence')
+    """
+    words = [w for w in re.split(r'[\s\-]+', term) if w]
+    parts = [re.escape(w).replace(r'\*', r'\w*') for w in words]
+    return r'\b' + r'[\s\-]+'.join(parts)
+
+
 def process_search_terms(file_path):
-    with open(file_path, 'r') as file:
+    """
+    Parse a boolean search query of the form  (a OR b OR "c d") AND (e OR f*) AND ...
+    into a list of AND-blocks, each a list of compiled OR-term regexes.
+    Operators are case-insensitive; parentheses and curly quotes are tolerated.
+    """
+    with open(file_path, 'r', encoding='utf-8') as file:
         content = file.read()
     
-    # Split into terms, ignoring "AND"
-    terms = re.split(r'\s+OR\s+|\s+AND\s+|\s+', content)
+    content = content.replace('“', '"').replace('”', '"')
+    content = content.replace('(', ' ').replace(')', ' ')
     
-    processed_terms = []
-    for term in terms:
-        term = term.strip().strip('"')
-        if not term:
-            continue
-        if '*' in term:
-            # Handle wildcards
-            term = term.replace('*', '.*')
-        else:
-            # Allow partial matches for non-wildcard terms
-            term = f'.*{re.escape(term)}.*'
-        processed_terms.append(term)
+    # Pull out quoted phrases first so operators inside quotes are never split on
+    phrases = []
+    def stash(match):
+        phrases.append(match.group(1))
+        return f' __PHRASE{len(phrases) - 1}__ '
+    content = re.sub(r'"([^"]*)"', stash, content)
     
-    return processed_terms
+    query_blocks = []
+    for block in re.split(r'\bAND\b', content, flags=re.IGNORECASE):
+        block_terms = []
+        for term in re.split(r'\bOR\b', block, flags=re.IGNORECASE):
+            term = term.strip()
+            if not term:
+                continue
+            term = re.sub(r'__PHRASE(\d+)__', lambda m: phrases[int(m.group(1))], term).strip()
+            if term:
+                block_terms.append(re.compile(term_to_regex(term), re.IGNORECASE))
+        if block_terms:
+            query_blocks.append(block_terms)
+    
+    print(f"Search query parsed into {len(query_blocks)} AND-blocks with "
+          f"{[len(b) for b in query_blocks]} OR-terms each")
+    return query_blocks
 
 
-def article_matches_query(article_text, processed_terms):
-    return any(re.search(term, article_text, re.IGNORECASE) for term in processed_terms)
+def article_matches_query(article_text, query_blocks):
+    """True only if every AND-block has at least one matching term."""
+    return all(any(rx.search(article_text) for rx in block) for block in query_blocks)
 
 
 
@@ -462,9 +523,9 @@ data = label_articles(data, relevant_clusters, irrelevant_clusters, borderline_c
 
 normalized_coherences = normalize_values(dict(sorted_all_coherences))
 
-features, labels, features_known, labels_known, le = prepare_features(data, doc_term_mat_xfm, group_centroids, normalized_coherences, relevant_clusters)
+features, labels, known_mask = prepare_features(data, doc_term_mat_xfm, group_centroids, normalized_coherences, relevant_clusters)
 
-all_predictions, f1_scores = train_multiple_classifiers(features_known, labels_known, random_state_clf)
+all_predictions, f1_scores = train_multiple_classifiers(features, labels, known_mask, random_state_clf)
 
 prediction_df = combine_predictions(all_predictions, features, group_centroids, normalized_coherences, doc_term_mat_xfm, irrelevant_clusters, f1_scores)
 

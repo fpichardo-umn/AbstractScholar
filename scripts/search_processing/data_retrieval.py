@@ -247,15 +247,18 @@ def update_from_pubmed(entry, xml_obj, config):
     """
     
     # Parse the XML response
+    journal_tag = xml_obj.find('journal')
+    pubdate_tag = xml_obj.find('pubdate')
     metadata = {
         'title':         xml_obj.find('articletitle').text if xml_obj.find('articletitle') else None,
         'orig_abstract': xml_obj.find('abstract').text if xml_obj.find('abstract') else '',
         'authors':       list(zip([ln.text for ln in xml_obj.find_all('lastname')], [ln.text for ln in xml_obj.find_all('initials')])) if xml_obj.find('lastname') else None,
-        'journal':       xml_obj.find('articletitle').text if xml_obj.find('articletitle') else None,
+        # Journal name is <Journal><Title> (this used to read <ArticleTitle>, putting the article title in 'journal')
+        'journal':       journal_tag.find('title').text if (journal_tag and journal_tag.find('title')) else None,
         'volume':        xml_obj.find('volume').text if xml_obj.find('volume') else None,
         'issue':         xml_obj.find('issue').text if xml_obj.find('issue') else None,
         'pages':         xml_obj.find('medlinepgn').text if xml_obj.find('medlinepgn') else None,
-        'year':          xml_obj.find('pubdate').find('year').text if xml_obj.find('pubdate').find('year') else None,
+        'year':          pubdate_tag.find('year').text if (pubdate_tag and pubdate_tag.find('year')) else None,
         'keywords':      '; '.join([val.text for val in xml_obj.find_all('keyword')]).lower() if xml_obj.find('keyword') else None
     }
     
@@ -268,15 +271,18 @@ def update_from_pubmed(entry, xml_obj, config):
     if metadata['authors']:
         metadata['authors'] =  '; '.join([val[0] + ' ' + val[1] for val in metadata['authors']])
     
-    # Update entry
+    # Update entry, but only with values PubMed actually has. (Overwriting with None erased
+    # existing data, and a None isn't '' so the entry then looked complete to the missing-data check.)
     for key in ['title', 'orig_abstract', 'authors', 'journal', 'volume', 'issue', 'pages', 'year', 'abstract']:
-        entry[key] = metadata[key]
+        if metadata[key]:
+            entry[key] = metadata[key]
     
     # Update keywords
-    if entry['keywords'] == '':
-        entry['keywords'] = metadata['keywords']
-    elif  entry['keywords'] != metadata['keywords']:
-        entry['keywords'] = entry['keywords'] + '; ' + metadata['keywords']
+    if metadata['keywords']:
+        if entry['keywords'] == '':
+            entry['keywords'] = metadata['keywords']
+        elif entry['keywords'] != metadata['keywords']:
+            entry['keywords'] = entry['keywords'] + '; ' + metadata['keywords']
     
     return entry
 
@@ -453,9 +459,10 @@ def retrieve_missing_data(df, config):
     stream_handler = logging.StreamHandler()
     stream_handler.setFormatter(logging.Formatter('%(message)s'))
     
-    # Add both handlers to the logger
-    logger.addHandler(file_handler)
-    logger.addHandler(stream_handler)
+    # Add both handlers to the logger (only once per Spyder kernel, or lines print repeatedly)
+    if not logger.handlers:
+        logger.addHandler(file_handler)
+        logger.addHandler(stream_handler)
     
     # Define key columns to check for missing data
     key_cols = ['title', 'abstract', 'authors', 'year']

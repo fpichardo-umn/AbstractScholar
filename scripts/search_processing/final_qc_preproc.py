@@ -51,8 +51,13 @@ def check_abstract_length(df, min_length=100):
 
 
 def check_publication_year(df, min_year=1900, max_year=2024):
-    """Check if the publication year is within the specified range."""
-    df['year_check'] = ~df['year'].apply(lambda x: min_year <= int(x) <= max_year)
+    """Check if the publication year is within the specified range (blank/invalid years are flagged)."""
+    def year_ok(x):
+        try:
+            return min_year <= int(float(x)) <= max_year
+        except (TypeError, ValueError):
+            return False
+    df['year_check'] = ~df['year'].apply(year_ok)
 
 
 def check_language(df, config):
@@ -108,11 +113,13 @@ def remove_flagged_entries(df, removal_log_df, flag_column, removal_reason, remo
     removal_log_df : pd.DataFrame
         Updated removal log DataFrame with logged removals.
     """
-    # Ensure the flag column contains integers, handling non-numeric values
-    df[flag_column] = pd.to_numeric(df[flag_column], errors='coerce').fillna(0).astype(int)
+    # Flags arrive as True/False, 'True'/'False', '1'/'0' or '' depending on earlier steps.
+    # (pd.to_numeric turned 'True' into NaN -> 0, so string-typed flags were silently ignored.)
+    flag_mask = df[flag_column].apply(is_true)
+    df[flag_column] = flag_mask.astype(int)
     
     # Identify indices of rows flagged for removal
-    flagged_indices = df[df[flag_column] == 1].index
+    flagged_indices = df[flag_mask].index
     
     # Create a DataFrame of rows to be removed, with reasons for removal
     to_append = df.loc[flagged_indices].assign(reason_for_removal=removal_reason, removal_step=removal_step)
@@ -122,6 +129,78 @@ def remove_flagged_entries(df, removal_log_df, flag_column, removal_reason, remo
     
     # Drop the flagged rows from the original DataFrame
     df.drop(index=flagged_indices, inplace=True)
+    
+    return df, removal_log_df
+
+
+def is_true(value):
+    """Flags come back from CSV as True/'True'/'1'/1/'' depending on the step."""
+    return str(value).strip().lower() in ('true', '1', '1.0')
+
+
+def current_hollow_mask(df):
+    """
+    Entries that are STILL hollow.
+    hollow_flag is set once at the start (bottom quantile of abstract content) and never
+    updated, so it is only trusted if the abstract hasn't gained content since then
+    (e.g. from metadata retrieval or a merge).
+    """
+    from nltk.corpus import stopwords
+    from nltk.tokenize import word_tokenize
+    stop_words = set(stopwords.words('english'))
+    
+    flagged = df['hollow_flag'].apply(is_true)
+    if 'non_stop_words_density' in df.columns:
+        orig_count = pd.to_numeric(df['non_stop_words_density'], errors='coerce').fillna(0)
+    else:
+        orig_count = pd.Series(0, index=df.index)
+    curr_count = df['abstract'].apply(
+        lambda text: len([w for w in word_tokenize(str(text)) if w.lower() not in stop_words]))
+    
+    return flagged & (curr_count <= orig_count)
+
+
+def review_hollow_entries(df, removal_log_df, config):
+    """
+    Hollow entries are no longer removed automatically. Two passes:
+    1st run: entries that are still hollow go to hollow_review.csv, pre-filled 'R'.
+             Nothing is removed.
+    2nd run (after you've reviewed it): 'R' rows are removed and logged, 'K' rows are kept,
+             and the sheet is renamed *_applied.csv so it isn't applied again.
+    """
+    review_path = config.get('hollow_review_csv', './data/search_processing/hollow_review.csv')
+    
+    if op.exists(review_path):
+        review = read_csv_utf8(review_path)
+        review['update_flag'] = review['update_flag'].fillna('').astype(str).str.strip().str.upper()
+        invalid = review[~review['update_flag'].isin(['R', 'K'])]
+        if len(invalid) > 0:
+            print(f"{len(invalid)} rows in {review_path} are not marked R or K; no hollow entries were removed.")
+            print(invalid[['orig_index', 'title', 'update_flag']].to_string())
+            return df, removal_log_df
+        
+        remove_ids = set(review.loc[review['update_flag'] == 'R', 'orig_index'].astype(str))
+        mask = df['orig_index'].astype(str).isin(remove_ids)
+        to_log = df[mask].assign(reason_for_removal='Hollow Data', removal_step='Final Preprocessing')
+        removal_log_df = pd.concat([removal_log_df, to_log], ignore_index=True)
+        df = df[~mask].copy()
+        
+        applied_path = review_path.replace('.csv', '_applied.csv')
+        os.replace(review_path, applied_path)
+        print(f"Hollow review applied: removed {mask.sum()}, kept {(review['update_flag'] == 'K').sum()}. "
+              f"Sheet moved to {applied_path}")
+    else:
+        mask = current_hollow_mask(df)
+        if mask.any():
+            cols = [c for c in ['orig_index', 'title', 'authors', 'year', 'journal', 'doi', 'abstract', 'orig_abstract'] if c in df.columns]
+            out = df.loc[mask, cols].copy()
+            out['update_flag'] = 'R'
+            out.to_csv(review_path, index=False)
+            print(f"{mask.sum()} entries still have little or no abstract. They are listed in {review_path} "
+                  "pre-filled 'R' (remove). Change any to 'K' to keep, then rerun final_qc_preproc.py. "
+                  "Nothing hollow has been removed yet.")
+        else:
+            print("No hollow entries remain.")
     
     return df, removal_log_df
 
@@ -138,51 +217,50 @@ config = load_user_config()
 preprocessed_df, removal_log_df = load_data(config)
 review_csv_path = config.get('duplicates_review_csv', './data/search_processing/duplicates_review.csv')
 
-# Load duplicates_review decisions if the file exists
+# Load duplicates_review decisions if the file exists.
+# The 'Decision' column only exists if duplicate_resolution flagged year/DOI conflicts.
 if op.exists(review_csv_path):
-    review_df = pd.read_csv(review_csv_path)
+    review_df = read_csv_utf8(review_csv_path)
+
+if op.exists(review_csv_path) and 'Decision' in review_df.columns:
+    review_df['Decision'] = review_df['Decision'].fillna('').astype(str).str.strip().str.upper()
+    # orig_index: int in the review sheet, str in preprocessed_df -> compare as strings
+    preproc_ids = set(preprocessed_df['orig_index'].astype(str))
     
-    # Process 'R' marked entries for removal
+    # Process 'R' marked entries for removal (log only rows that are actually removed,
+    # so rerunning this script doesn't log them twice)
     removal_logs = []
     indices_to_remove = []
     for _, row in review_df[review_df['Decision'] == 'R'].iterrows():
-        # Prepare the row to be appended to the removal log
-        row_to_log = row.drop(['Decision']).to_dict()
-        row_to_log.update({
-            'reason_for_removal': 'Duplicate',
-            'removal_step': 'Final Preprocessing'
-        })
-        removal_logs.append(row_to_log)
-        
-        # Collect indices to remove
-        if row['orig_index'] in preprocessed_df['orig_index'].values:
-            indices_to_remove.append(row['orig_index'])
+        if str(row['orig_index']) in preproc_ids:
+            row_to_log = row.drop(['Decision']).to_dict()
+            row_to_log.update({
+                'reason_for_removal': 'Duplicate',
+                'removal_step': 'Final Preprocessing'
+            })
+            removal_logs.append(row_to_log)
+            indices_to_remove.append(str(row['orig_index']))
     
     # Remove rows in one operation
-    preprocessed_df = preprocessed_df[~preprocessed_df['orig_index'].isin(indices_to_remove)]
+    preprocessed_df = preprocessed_df[~preprocessed_df['orig_index'].astype(str).isin(indices_to_remove)]
     
     if removal_logs:
         removal_log_df = pd.concat([removal_log_df, pd.DataFrame(removal_logs)], ignore_index=True)
     
     # Process 'A' marked entries for addition
+    preproc_ids = set(preprocessed_df['orig_index'].astype(str))
     additions = []
     for _, row in review_df[review_df['Decision'] == 'A'].iterrows():
         # Ensure the orig_index is not already in preprocessed_df
-        if row['orig_index'] not in preprocessed_df['orig_index'].values:
-            # Drop 'Index' and 'Decision' columns and prepare the row to add
-            row_to_add = row.drop(['Index', 'Decision']).to_frame().T
+        if str(row['orig_index']) not in preproc_ids:
+            row_to_add = row.drop(['Index', 'Decision'], errors='ignore').to_frame().T
             additions.append(row_to_add)
     
     if additions:
         preprocessed_df = pd.concat([preprocessed_df] + additions, ignore_index=True)
 
-# Remove hollow data
-preprocessed_df, removal_log_df = remove_flagged_entries(
-    preprocessed_df, removal_log_df, 
-    flag_column='hollow_flag', 
-    removal_reason='Hollow Data', 
-    removal_step='Final Preprocessing'
-)
+# Hollow data: reviewed by you, not removed automatically (see review_hollow_entries)
+preprocessed_df, removal_log_df = review_hollow_entries(preprocessed_df, removal_log_df, config)
 
 # Remove grey data
 preprocessed_df, removal_log_df = remove_flagged_entries(
@@ -196,7 +274,7 @@ preprocessed_df, removal_log_df = remove_flagged_entries(
 perform_quality_checks(preprocessed_df, config)
 
 # Update data files
-backup_and_save(preprocessed_df, removal_log_df, config, extra_backup_suffix='fianl_qc')
+backup_and_save(preprocessed_df, removal_log_df, config, extra_backup_suffix='final_qc')
 
 num_flagged_entries = preprocessed_df.needs_review.sum()
 

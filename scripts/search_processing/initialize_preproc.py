@@ -76,9 +76,12 @@ def initialize_preprocessing(config):
     preprocessed_path   = config.get('preprocessed_file_path', './data/preprocessed_data.csv')
     removal_log_path    = config.get('removal_log_path', './data/search_processing/removal_log.csv')
     
+    # 'overwrite: False' in the config is the string 'False', which used to count as True
+    overwrite = config_bool(config, 'overwrite', False)
+    
     # Load search results and create preprocessed data file
-    if (not os.path.exists(preprocessed_path)) or config.get('overwrite', False):
-        preprocessed_df = pd.read_csv(search_results_path)
+    if (not os.path.exists(preprocessed_path)) or overwrite:
+        preprocessed_df = read_csv_utf8(search_results_path)
         
         # make sure the columns are correct in the search results
         preprocessed_df = check_cols_and_rename(preprocessed_df)
@@ -96,7 +99,7 @@ def initialize_preprocessing(config):
         raise FileExistsError(f"Overwrite is set to false and {preprocessed_path} exists already.")
     
     # Initialize removal log
-    if (not os.path.exists(removal_log_path)) or config.get('overwrite', False):
+    if (not os.path.exists(removal_log_path)) or overwrite:
         columns = list(preprocessed_df.columns) + ['reason_for_removal', 'removal_step']
         removal_log_df = pd.DataFrame(columns=columns)
         removal_log_df.to_csv(removal_log_path, index=False)
@@ -228,7 +231,8 @@ def assess_doi_recovery(df, config):
     manual_review_csv = config.get('doi_manual_csv', './data/search_processing/doi_manual_review.csv')
     df_filtered['update_flag'] = ''
     cols_to_save = ['title', 'update_flag', 'authors', 'journal', 'year', 'abstract', 'doi', 'hollow_flag']
-    df_filtered[df_filtered['doi_recovery_flag'] == 'manual'][cols_to_save].to_csv(manual_review_csv)
+    # index_label: process_manual_entries reads this file with index_col='orig_index'
+    df_filtered[df_filtered['doi_recovery_flag'] == 'manual'][cols_to_save].to_csv(manual_review_csv, index_label='orig_index')
     
     print(f"Please see and review list of articles requiring manual doi review: {manual_review_csv}")
     

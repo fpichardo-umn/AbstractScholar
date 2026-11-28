@@ -44,12 +44,43 @@ def extract_or_return(data):
 
 
 def load_user_config(config_file='user_config.txt'):
+    """
+    Read 'key: value' lines. Blank lines and lines starting with '#' are skipped.
+    Only the first ':' separates key from value, so values may contain ':' (e.g. C:\\paths).
+    All values are returned as strings; use config_bool() for true/false settings.
+    """
     config = {}
     with open(config_file, 'r') as file:
         for line in file:
-            key, value = line.strip().split(':')
+            line = line.strip()
+            if not line or line.startswith('#') or ':' not in line:
+                continue
+            key, value = line.split(':', 1)
             config[key.strip()] = value.strip()
     return config
+
+
+def config_bool(config, key, default=False):
+    """
+    Read a true/false setting. Config values are strings, and the string 'False'
+    is truthy in Python, so `if config.get(key)` was always True when the key existed.
+    """
+    value = config.get(key, default)
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ('true', 't', 'yes', 'y', '1')
+
+
+def read_csv_utf8(path, **kwargs):
+    """
+    Read a CSV as UTF-8 (what pandas writes by default), falling back to latin1 only if
+    the file isn't valid UTF-8. Reading UTF-8 files as latin1 garbled every accented
+    character (e.g. 'é' -> 'Ã©'), and it compounded with each load/save cycle.
+    """
+    try:
+        return pd.read_csv(path, encoding='utf-8', **kwargs)
+    except UnicodeDecodeError:
+        return pd.read_csv(path, encoding='latin1', **kwargs)
 
 
 def update_doi_counts(removal_log_df, preprocessed_df):
@@ -190,8 +221,8 @@ def load_data(config):
         raise FileNotFoundError("One or both of the specified files do not exist.")
 
     # Load preprocessed data and removal log
-    preprocessed_df = pd.read_csv(preprocessed_path, index_col='orig_index', encoding='latin1')
-    removal_log_df  = pd.read_csv(removal_log_path, index_col='orig_index', encoding='latin1')
+    preprocessed_df = read_csv_utf8(preprocessed_path, index_col='orig_index')
+    removal_log_df  = read_csv_utf8(removal_log_path, index_col='orig_index')
     
     preprocessed_df.index.name = 'index'
     removal_log_df.index.name = 'index'
@@ -340,11 +371,12 @@ def remove_standard_text(df, config):
         DataFrame with cleaned 'abstract' column.
     """
     
-    header_list = ['background[:.]', 'background.[:.]', 'background and aims[:.]', 'background/aims[:.]','background and purpose[:.]','background and objectives[:.]','background & objectives[:.]',  'summary[:.]', 'introduction[:.]', 'methods[:.]', 'results[:.]', 'conclusions[:.]', 'objective[:.]', 'objectives[:.]', 'discussion[:.]', 'aims[:.]', 'aims/hypothesis', 'rationale[:.]', 'importance[:.]', '\[abstract from author\]']
+    header_list = ['background[:.]', 'background.[:.]', 'background and aims[:.]', 'background/aims[:.]','background and purpose[:.]','background and objectives[:.]','background & objectives[:.]',  'summary[:.]', 'introduction[:.]', 'methods[:.]', 'results[:.]', 'conclusions[:.]', 'objective[:.]', 'objectives[:.]', 'discussion[:.]', 'aims[:.]', 'aims/hypothesis', 'rationale[:.]', 'importance[:.]', r'\[abstract from author\]']
     header_patterns = [re.compile(pat) for pat in header_list]
 
     # if markdown is used in abstracts, set markdown=True
-    df['abstract'] = df['abstract'].apply(lambda x: clean_abstract(x, header_patterns, markdown=config.get('markdown', False)))
+    markdown = config_bool(config, 'markdown', False)
+    df['abstract'] = df['abstract'].apply(lambda x: clean_abstract(x, header_patterns, markdown=markdown))
     df.abstract    = df.abstract.str.strip()
     
     # Remove longer standard text, e.g. copyright notices
@@ -370,11 +402,11 @@ def remove_standard_text_entry(entry, config):
         Cleaned up abstract text
     """
     
-    header_list = ['background[:.]', 'background.[:.]', 'background and aims[:.]', 'background/aims[:.]','background and purpose[:.]','background and objectives[:.]','background & objectives[:.]',  'summary[:.]', 'introduction[:.]', 'methods[:.]', 'results[:.]', 'conclusions[:.]', 'objective[:.]', 'objectives[:.]', 'discussion[:.]', 'aims[:.]', 'aims/hypothesis', 'rationale[:.]', 'importance[:.]', '\[abstract from author\]']
+    header_list = ['background[:.]', 'background.[:.]', 'background and aims[:.]', 'background/aims[:.]','background and purpose[:.]','background and objectives[:.]','background & objectives[:.]',  'summary[:.]', 'introduction[:.]', 'methods[:.]', 'results[:.]', 'conclusions[:.]', 'objective[:.]', 'objectives[:.]', 'discussion[:.]', 'aims[:.]', 'aims/hypothesis', 'rationale[:.]', 'importance[:.]', r'\[abstract from author\]']
     header_patterns = [re.compile(pat) for pat in header_list]
 
     # if markdown is used in abstracts, set markdown=True
-    entry = clean_abstract(str(entry), header_patterns, markdown=config.get('markdown', False))
+    entry = clean_abstract(str(entry), header_patterns, markdown=config_bool(config, 'markdown', False))
 
     return entry
 
@@ -397,10 +429,13 @@ def process_manual_entries(preprocessed_df, removal_log_df, config, filepath):
     Updated preprocessed_df and removal_log_df.
     """
     # Load the manual review DataFrame
-    review_df  = pd.read_csv(filepath, index_col='orig_index', encoding='latin1')
+    review_df  = read_csv_utf8(filepath, index_col='orig_index')
     review_df  = replace_nulls(review_df, review_df.columns)
     review_df.index.name = 'index'
     review_df['orig_index'] = review_df.index
+    
+    # Accept lowercase flags / stray spaces (e.g. 'u ' -> 'U')
+    review_df['update_flag'] = review_df['update_flag'].astype(str).str.strip().str.upper()
 
     # Update entries marked 'U' and 'G' for update
     update_df = review_df[(review_df['update_flag'] == 'U') | (review_df['update_flag'] == 'G')]
@@ -470,19 +505,21 @@ def query_crossref(title, logger):
     
     results = []
     
-    # Query CrossRef API for articles by title (first encoding attempt)
-    encoded_title = quote(title)
-    response = requests.get(f"https://api.crossref.org/works?query.title={encoded_title}&rows=5")
-    if response.status_code != 200:
-        logger.info(f"CrossRef API request failed for title: {title}")
-        results.append(response.json().get('message', {}).get('items', []))
-    
-    # Query CrossRef API for articles by title (second encoding attempt)
-    encoded_title = quote_plus(title)
-    response = requests.get(f"https://api.crossref.org/works?query.title={encoded_title}&rows=5")
-    if response.status_code != 200:
-        logger.info(f"CrossRef API request failed for title: {title}")
-        results.append(response.json().get('message', {}).get('items', []))
+    # Two URL encodings of the title (quote and quote_plus) can return different hits
+    for encode in (quote, quote_plus):
+        encoded_title = encode(title)
+        try:
+            response = requests.get(f"https://api.crossref.org/works?query.title={encoded_title}&rows=5", timeout=30)
+        except requests.RequestException as e:
+            logger.info(f"CrossRef API request error for title: {title} ({e})")
+            continue
+        
+        # Keep results on SUCCESS. (This check was inverted (!= 200), so results were only
+        # kept for failed requests and automatic DOI recovery never found anything.)
+        if response.status_code == 200:
+            results.append(response.json().get('message', {}).get('items', []))
+        else:
+            logger.info(f"CrossRef API request failed ({response.status_code}) for title: {title}")
     
     if not results:
         return None # Return None if there's an error with the API request
@@ -522,8 +559,12 @@ def extract_confirm_doi_crossref(title, year, authors, results, logger, config):
             work_year = work_year or work.get('published-online', {}).get('date-parts', [[None]])[0][0]  # Fallback to online date
             work_authors = [f"{a.get('family')}, {a.get('given')}" for a in work.get('author', [])]
             
-            # Check for similarity between years
-            year_similarity_bool = fuzz.partial_ratio(str(year), str(work_year)) == 75 # off by one digit
+            # Same year or off by one (print vs. online dates). The old check,
+            # fuzz.partial_ratio(...) == 75, rejected exact matches (those score 100).
+            try:
+                year_similarity_bool = abs(int(year) - int(work_year)) <= 1
+            except (TypeError, ValueError):
+                year_similarity_bool = False  # missing year on either side
             
             # Check for title and authors match
             if year_similarity_bool and match_title(title, work_title, config) and match_authors(authors, work_authors, config):
@@ -561,7 +602,7 @@ def search_for_article_crossref(title, year, authors, logger, config):
     """
     
     # Query CrossRef API for articles by title    
-    works = query_crossref(title, title)
+    works = query_crossref(title, logger)
     
     if not works:
         return None # Return None if there's an error with the API request
@@ -593,12 +634,16 @@ def retrieve_missing_dois(preprocessed_df, config):
     stream_handler = logging.StreamHandler()
     stream_handler.setFormatter(logging.Formatter('%(message)s'))
     
-    # Add both handlers to the logger
-    logger.addHandler(file_handler)
-    logger.addHandler(stream_handler)
+    # Add both handlers to the logger (only once: rerunning in the same Spyder kernel
+    # used to stack handlers and print every line multiple times)
+    if not logger.handlers:
+        logger.addHandler(file_handler)
+        logger.addHandler(stream_handler)
     
     manual_review_csv = config.get('doi_manual_csv', './data/search_processing/doi_manual_review.csv')
-    cols_to_save = ['title', 'authors', 'journal', 'year', 'abstract', 'doi', 'hollow_flag']
+    # Must match the columns/order assess_doi_recovery writes; rows are appended to that file
+    # (previously 'update_flag' was missing here, so appended rows were shifted one column)
+    cols_to_save = ['title', 'update_flag', 'authors', 'journal', 'year', 'abstract', 'doi', 'hollow_flag']
     
     # Filter DataFrame to include only articles flagged as 'auto' for DOI recovery
     auto_recovery_df = preprocessed_df[preprocessed_df['doi_recovery_flag'] == 'auto']
@@ -615,18 +660,26 @@ def retrieve_missing_dois(preprocessed_df, config):
     
     for index, row in auto_recovery_df.iterrows():
         logger.info(f"Processing article index {index}: Title - {row['title']}, Year - {row['year']}, Authors - {row['authors']}")
-        doi = search_for_article_crossref(row['title'], int(row['year']), row['authors'], logger, config)
+        try:
+            year = int(float(row['year']))
+        except (TypeError, ValueError):
+            year = None
+        doi = search_for_article_crossref(row['title'], year, row['authors'], logger, config)
+        
+        review_row = preprocessed_df.loc[index].reindex(cols_to_save).fillna('')
         if doi:
             doi_found_count += 1
-            # logging.info(f"DOI found: {doi}")
             preprocessed_df.at[index, 'doi'] = doi
+            # Put auto-found DOIs on the review sheet pre-filled with 'U' so you can confirm
+            # them (a wrong DOI can pull wrong metadata or trigger a duplicate-DOI removal)
+            review_row['doi'] = doi
+            review_row['update_flag'] = 'U'
         else:
             manual_count += 1
-            # logging.info("No DOI found, setting to manual retrieval.")
             # Flag for manual recovery if DOI not found
             preprocessed_df.at[index, 'doi_recovery_flag'] = 'manual'
-            # Add this row to the list for manual review
-            manual_review_entries.append(preprocessed_df.loc[index][cols_to_save])
+            review_row['update_flag'] = ''
+        manual_review_entries.append(review_row)
         curr_step = doi_found_count + manual_count
         if curr_step % 10 == 0:
             logger.info(f"Progress: {index}: {curr_step}/{total_entries}, DOIs found: {doi_found_count}, Manual: {manual_count}")
@@ -636,7 +689,10 @@ def retrieve_missing_dois(preprocessed_df, config):
     
     # Convert the list to a DataFrame and append it to the manual_review_csv in one go
     if manual_review_entries:
-        pd.DataFrame(manual_review_entries).to_csv(manual_review_csv, mode='a', header=not os.path.exists(manual_review_csv))
+        pd.DataFrame(manual_review_entries)[cols_to_save].to_csv(
+            manual_review_csv, mode='a', header=not os.path.exists(manual_review_csv), index_label='orig_index')
+        logger.info(f"Auto-found DOIs are on {manual_review_csv} pre-filled 'U' (confirm or change); "
+                    f"unfound ones have a blank flag.")
     
 
     return preprocessed_df

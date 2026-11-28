@@ -81,18 +81,20 @@ def handle_removals(review_df, preprocessed_df, removal_log_df, action_log):
     
     removals = review_df[review_df['update_flag'].str.upper() == 'R']
     
+    # Keys are uppercase; flag_note is uppercased before lookup, so 'Dup', 'DUP', 'dup' all work
+    # (previously the keys were 'Dup'/'Irrelevant' while the instructions say 'DUP'/'IRRELEVANT')
     reason_map = {
         'H': 'Hollow data that cannot be recouped',
         'G': 'Grey literature',
-        'Dup': 'Removed for being a duplicate',
-        'Irrelevant': 'Not relevant to the search criteria'
+        'DUP': 'Removed for being a duplicate',
+        'IRRELEVANT': 'Not relevant to the search criteria'
     }
     
     indices_to_remove = []
     removal_rows = []  # List to collect rows for the removal log
     
     for _, row in removals.iterrows():
-        reason = reason_map.get(row['flag_note'], 'Unknown reason')
+        reason = reason_map.get(str(row['flag_note']).strip().upper(), 'Unknown reason')
         removed_article = preprocessed_df[preprocessed_df['orig_index'] == str(row['orig_index'])].assign(reason_for_removal=reason, removal_step='Duplicate Resolution')
         removal_rows.append(removed_article)
         indices_to_remove.append(str(row.name))
@@ -128,21 +130,24 @@ def handle_keeps(review_df, preprocessed_df, removal_log_df, action_log):
     
     keeps = review_df[review_df['update_flag'].str.upper() == 'K']
     
-    indices_to_remove = []
-    if sum([idx in removal_log_df['orig_index'].values for idx in keeps.orig_index]):
-        for _, row in keeps.iterrows():
-            if row['orig_index'] in removal_log_df['orig_index'].values:
-                kept_article = removal_log_df[removal_log_df['orig_index'] == str(row['orig_index'])]
-                preprocessed_df = pd.concat([preprocessed_df, kept_article])
-                removal_log_df = removal_log_df[removal_log_df['orig_index'] != str(row['orig_index'])]
-                indices_to_remove.append(str(row.name))
-                
-                action_log['updated'].append(str(row['orig_index']))
-                
-    # Remove duplicates from the preprocessed data
-    removal_log_df.drop(indices_to_remove, inplace=True)
+    # Compare as strings: the review sheet's orig_index is read as int while the removal log's
+    # is str, so `int in str_values` was always False and 'K' never restored a removed article.
+    removed_ids = set(removal_log_df['orig_index'].astype(str))
+    log_only_cols = [c for c in ['reason_for_removal', 'removal_step', 'dup_doi_cnt'] if c in removal_log_df.columns]
     
-    return preprocessed_df, action_log
+    for _, row in keeps.iterrows():
+        orig_id = str(row['orig_index'])
+        if orig_id in removed_ids and orig_id not in set(preprocessed_df['orig_index'].astype(str)):
+            kept_article = removal_log_df[removal_log_df['orig_index'].astype(str) == orig_id]
+            kept_article = kept_article.drop(columns=log_only_cols).iloc[[0]]
+            kept_article.index = [orig_id]
+            preprocessed_df = pd.concat([preprocessed_df, kept_article])
+            removal_log_df = removal_log_df[removal_log_df['orig_index'].astype(str) != orig_id]
+            
+            action_log['updated'].append(orig_id)
+    
+    # removal_log_df is returned too (before, the restored article stayed in the removal log)
+    return preprocessed_df, removal_log_df, action_log
 
 
 def handle_merges(review_df, preprocessed_df, removal_log_df, config, action_log):
@@ -252,9 +257,14 @@ def detailed_merge(review_df, group_df, preprocessed_df, removal_log_df, config,
             if str(orig_index) in preproc_index else \
             removal_log_df[removal_log_df['orig_index'].astype(str) == str(orig_index)]
 
+        if article.empty:
+            continue
+        
         # Select the longest journal name
-        if len(article['journal'].str.strip()) > len(merged_journal):
-            merged_journal = article['journal'].str.strip().values[0]
+        # (.values[0]: len() of the Series was always 1, so this compared 1 to the string length)
+        journal = str(article['journal'].values[0]).strip()
+        if len(journal) > len(merged_journal):
+            merged_journal = journal
 
         # Consolidate keywords, ensuring uniqueness
         article_keywords = set([kw.lower() for kw in article['keywords'].str.split(';').values[0] if kw])
@@ -264,16 +274,21 @@ def detailed_merge(review_df, group_df, preprocessed_df, removal_log_df, config,
         article_authors = set([kw.lower() for kw in article['authors'].str.split(';').values[0] if kw])
         merged_authors.update(article_authors)
         
-        # Update lists for checks
-        set_of_years.add(article['year'].astype(int).astype(str).str.strip().values[0])
-        set_of_dois.add(article['doi'].astype(str).str.strip().values[0])
+        # Update lists for checks (blank/invalid years are filtered out below)
+        set_of_years.add(str(article['year'].values[0]).strip().split('.')[0])
+        set_of_dois.add(str(article['doi'].values[0]).strip())
         
-
         # Select the longest abstract
-        if len(article['abstract']) > longest_abstract_len:
-            longest_abstract = article['abstract'].str.strip().values[0]
-            longest_abstract_len = len(article['abstract'])
+        # (same len()-of-Series bug: the first article was always 'longest' and became the primary)
+        abstract = str(article['abstract'].values[0]).strip()
+        if primary_article is None or len(abstract) > longest_abstract_len:
+            longest_abstract = abstract
+            longest_abstract_len = len(abstract)
             primary_article = article.copy()
+    
+    if primary_article is None:
+        print(f"Warning: none of the articles in merge group {group_df['group_id'].iloc[0]} were found; skipped.")
+        return preprocessed_df, removal_log_df
 
     # Update the primary article with merged information
     new_idx = str(preprocessed_df.shape[0] + removal_log_df.shape[0])
@@ -339,7 +354,7 @@ def process_article_duplicates(preprocessed_df, removal_log_df, combined_df, con
     
     # Load the manual review DataFrame
     review_csv_path = config.get('duplicates_review_csv', './data/search_processing/duplicates_review.csv')
-    review_df  = pd.read_csv(review_csv_path, encoding='latin1', index_col='orig_index')
+    review_df  = read_csv_utf8(review_csv_path, index_col='orig_index')
     
     columns_to_remove = ['flag_years', 'flag_dois', 'to_review', 'Decision']
     columns_to_remove = list(set(columns_to_remove).intersection(review_df.columns))
@@ -355,16 +370,18 @@ def process_article_duplicates(preprocessed_df, removal_log_df, combined_df, con
     removal_log_df, action_log = handle_removals(review_df, preprocessed_df, removal_log_df, action_log)
     
     # Process keeps ('K')
-    preprocessed_df, action_log = handle_keeps(review_df, preprocessed_df, removal_log_df, action_log)
+    preprocessed_df, removal_log_df, action_log = handle_keeps(review_df, preprocessed_df, removal_log_df, action_log)
     
     # Process merges ('M')
     preprocessed_df, removal_log_df, action_log = handle_merges(review_df, preprocessed_df, removal_log_df, config, action_log)
     
     # Notify and save if reviews are needed
     if 'flag_years' in review_df.columns or 'flag_dois' in review_df.columns:
-        # Handle NaNs
-        review_df.flag_years.fillna(False, inplace=True)
-        review_df.flag_dois.fillna(False, inplace=True)
+        # Handle NaNs (either column may be missing if only one kind of flag was raised)
+        for col in ['flag_years', 'flag_dois']:
+            if col not in review_df.columns:
+                review_df[col] = False
+            review_df[col] = review_df[col].fillna(False).astype(bool)
         
         review_df['to_review'] = review_df['flag_years'] | review_df['flag_dois']
         if sum(review_df['to_review']) > 0:

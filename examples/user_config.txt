@@ -7,6 +7,7 @@ markdown: False
 hollow_quantile: 0.15
 hollow_quantile_threshold: 5
 doi_manual_csv: ./data/search_processing/doi_manual_review.csv
+hollow_review_csv: ./data/search_processing/hollow_review.csv
 lsh_thresh: 0.5
 lsh_num_perm: 200
 auto_retrieval_log: ./data/logs/auto_retrieval.txt
@@ -45,6 +46,7 @@ group_iterations: 10
 kmeans_sim: bic
 kmeans_max_k: 50
 max_edist: 0.2
+random_seed: 42
 categorized_data_file: ./data/text_analysis/categorized_articles.csv
 removal_log_file: ./data/text_removal_log.csv
 preprocessed_data_file: ./data/preprocessed_data.csv

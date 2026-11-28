@@ -85,7 +85,8 @@ def clean_column(column):
     """
     
     cleaned = column.fillna('').apply(lambda x: x.lower()).apply(remove_punc).apply(clean_nums).str.split(';')
-    cleaned = cleaned.apply(lambda x: list(dict.fromkeys([item.strip() for item in x[0].split()])))
+    # Use every ';'-separated item (previously only x[0], i.e. the first keyword / first author)
+    cleaned = cleaned.apply(lambda x: list(dict.fromkeys([word.strip() for item in x for word in item.split()])))
     return cleaned.apply(lambda x: ' '.join(x))
 
 
@@ -102,7 +103,15 @@ def preprocess_data(data):
     
     data['abstract'] = data['abstract'].fillna('')
     #data = data[data.abstract.apply(len) > 50]
-    data = data.drop_duplicates('title').reset_index(drop=True)
+    
+    # Do NOT drop rows here: every later script assumes row i of the matrix is row i of the
+    # data file. Duplicates are handled (with your review) in the search-processing phase.
+    dup_titles = data['title'].str.lower().str.strip().duplicated(keep=False)
+    if dup_titles.any():
+        print(f"Note: {dup_titles.sum()} articles share a title with another article "
+              "(kept; check them if they weren't intentional during duplicate review).")
+    
+    data = data.reset_index(drop=True)
     pd_idx = data.index.tolist()
 
     keywords = clean_column(data.keywords)
@@ -223,7 +232,7 @@ def make_svd(doc_term_mat, n_components, remove_0=False):
     - latent_sa: The fitted TruncatedSVD object.
     - doc_term_mat_latent_sa: The transformed document-term matrix after SVD.
     """
-    latent_sa = TruncatedSVD(n_components, algorithm='arpack')
+    latent_sa = TruncatedSVD(n_components, algorithm='arpack', random_state=42)
     latent_sa = latent_sa.fit(doc_term_mat)
     if remove_0:
         latent_sa.components_[0] = 0

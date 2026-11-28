@@ -274,8 +274,9 @@ def group_abstracts_ensemble(data, doc_term_mat_xfm, best_k, num_groupings, kmea
     # Estimate initial eps for DBSCAN
     initial_eps = estimate_dbscan_eps(doc_term_mat_xfm)*.7
 
+    progress_every = max(1, myround(int(num_groupings // 10)))
     for a in range(num_groupings):
-        if a % myround(int(num_groupings // 10)) == 0:
+        if a % progress_every == 0:
             print(f"Iteration {a}/{num_groupings}")
         
         # Feature subsampling
@@ -436,7 +437,7 @@ def write_cluster_titles(data, clusters, cluster_titles_txt):
     """Write cluster titles to a file."""
     cluster_sort = list(range(len(clusters))) + [999]
     
-    with open(cluster_titles_txt, 'w', encoding='iso-8859-1') as f:
+    with open(cluster_titles_txt, 'w', encoding='utf-8') as f:
         for cluster in cluster_sort:
             cluster_name = cluster if cluster != 999 else 'solo'
             f.write('Cluster {}:\n'.format(cluster_name))
@@ -537,6 +538,13 @@ def optimize_max_edist(edist, initial_max_edist, data_percentile, data_size):
             best_solo = solo
             best_G_strong = G_strong
 
+    if best_clusters is None:
+        # No tested value produced enough clusters; fall back to the initial threshold
+        print("Warning: no max_edist in the search range met the cluster-count requirement; "
+              f"using the initial value {initial_max_edist:.3f}.")
+        best_max_edist = initial_max_edist
+        best_clusters, best_solo, best_G_strong = cluster_graphs(edist, initial_max_edist)
+
     print(f"Optimized max_edist: {best_max_edist}")
     print(f"Number of clusters: {len(best_clusters)}")
     print(f"Number of solo articles: {len(best_solo)}")
@@ -610,6 +618,13 @@ def myround(x, base=5):
 config = load_user_config()
 data = load_data(config)
 
+# Seed everything random in this script (feature subsampling, noise, and every KMeans
+# call, which falls back to numpy's global RNG). Same data + same seed -> same clusters,
+# so a rerun doesn't invalidate a cluster review you've already done.
+random_seed = int(config.get('random_seed', 42))
+np.random.seed(random_seed)
+print(f"Random seed: {random_seed}")
+
 dataset_size_threshold = 500
 
 # Get the configuration parameters
@@ -662,5 +677,5 @@ avg_cluster_score = {cluster_idx: nx.algorithms.average_clustering(G_strong.subg
                      for cluster_idx, cluster in enumerate(clusters)}
 
 # Save clustering data
-data.drop('group_strs', axis = 1).to_csv(clustered_data_txt, sep = '\t', encoding='latin1', index = False)
+data.drop('group_strs', axis = 1).to_csv(clustered_data_txt, sep = '\t', encoding='utf-8', index = False)
 save_to_pickle([clusters, avg_cluster_score, G_strong], clusters_pickle_filename)

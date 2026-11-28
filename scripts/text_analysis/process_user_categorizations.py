@@ -50,24 +50,40 @@ COLUMNS_TO_KEEP = [
 ]
 
 def load_categorized_data(file_path: str) -> pd.DataFrame:
-    """Load the CSV file into a pandas DataFrame."""
+    """Load the CSV file into a pandas DataFrame and validate the judgments."""
     try:
-        return pd.read_csv(file_path)
+        data = pd.read_csv(file_path)
     except FileNotFoundError:
         print(f"Error: File {file_path} not found.")
         sys.exit(1)
+    
+    # Accept 'k'/'d' and stray spaces. Anything else (blank, typo) used to be silently
+    # dropped from BOTH outputs, i.e. the article vanished. Stop instead and show the rows.
+    data['user_judgment'] = data['user_judgment'].fillna('').astype(str).str.strip().str.upper()
+    invalid = data[~data['user_judgment'].isin(['K', 'D'])]
+    if len(invalid) > 0:
+        print(f"Error: {len(invalid)} rows in {file_path} have a user_judgment that is not K or D:")
+        print(invalid[['orig_index', 'title', 'user_judgment']].to_string())
+        print("Fix these rows and rerun. Nothing was written.")
+        sys.exit(1)
+    
+    return data
 
 def process_dropped_entries(data: pd.DataFrame, output_file: str):
     """Process and save dropped entries."""
     dropped = data[data['user_judgment'] == 'D'].copy()
     dropped['removal_reason'] = 'Irrelevant'
+    n_new = len(dropped)
     
     if op.exists(output_file):
         orig_dropped = pd.read_csv(output_file)
         dropped = pd.concat([orig_dropped, dropped])
+        # Rerunning this script shouldn't log the same article twice
+        if 'orig_index' in dropped.columns:
+            dropped = dropped.drop_duplicates(subset='orig_index', keep='last')
     
     dropped.to_csv(output_file, index=False)
-    print(f"Dropped {len(dropped)} entries. Saved to {output_file}")
+    print(f"Dropped {n_new} entries this round ({len(dropped)} total in log). Saved to {output_file}")
 
 def version_preprocessed_data(config: dict):
     """Version the existing preprocessed_data.csv file."""
@@ -124,7 +140,7 @@ removal_log_file = normalize_path(config.get('removal_log_file', 'data/text_remo
 process_dropped_entries(categorized_data, removal_log_file)
 
 # Determine processing based on reset_for_pipeline
-reset_for_pipeline = config.get('reset_for_pipeline', 'false').lower() in ('true', 'yes', '1', 'on')
+reset_for_pipeline = config_bool(config, 'reset_for_pipeline', False)
 
 # Ensure necessary paths are in the config
 config['preprocessed_data_file'] = normalize_path(config.get('preprocessed_data_file', 'data/preprocessed_data.csv'))

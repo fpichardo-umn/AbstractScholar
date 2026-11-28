@@ -120,12 +120,31 @@ def get_top_words_art(art_idx_list, docs, terms, components, doc_term_mat_xfm, c
 
 
 def load_user_config(config_file='user_config.txt'):
+    """
+    Read 'key: value' lines. Blank lines and lines starting with '#' are skipped.
+    Only the first ':' separates key from value, so values may contain ':' (e.g. C:\\paths).
+    All values are returned as strings; use config_bool() for true/false settings.
+    """
     config = {}
     with open(config_file, 'r') as file:
         for line in file:
-            key, value = line.strip().split(':')
+            line = line.strip()
+            if not line or line.startswith('#') or ':' not in line:
+                continue
+            key, value = line.split(':', 1)
             config[key.strip()] = value.strip()
     return config
+
+
+def config_bool(config, key, default=False):
+    """
+    Read a true/false setting. Config values are strings, and the string 'False'
+    is truthy in Python, so `if config.get(key)` was always True when the key existed.
+    """
+    value = config.get(key, default)
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ('true', 't', 'yes', 'y', '1')
 
 
 def load_data(config, clustered_data=False):
@@ -153,11 +172,11 @@ def load_data(config, clustered_data=False):
     if not os.path.exists(preprocessed_path):
         raise FileNotFoundError("The preprocessed data file does not exist.")
 
-    # Load preprocessed data
+    # Load preprocessed data (tab-separated clustered file, or comma-separated preprocessed file)
     try:
-        preprocessed_df = pd.read_csv(preprocessed_path, index_col='orig_index', encoding='latin1', sep='\t')
-    except:
-        preprocessed_df = pd.read_csv(preprocessed_path, index_col='orig_index', encoding='latin1')
+        preprocessed_df = read_csv_utf8(preprocessed_path, index_col='orig_index', sep='\t')
+    except ValueError:
+        preprocessed_df = read_csv_utf8(preprocessed_path, index_col='orig_index')
     
     preprocessed_df.index.name = 'index'
     preprocessed_df['orig_index'] = preprocessed_df.index
@@ -166,6 +185,17 @@ def load_data(config, clustered_data=False):
     preprocessed_df.index = preprocessed_df.index.astype(int).astype(str)
     
     return preprocessed_df
+
+
+def read_csv_utf8(path, **kwargs):
+    """
+    Read a CSV as UTF-8 (what pandas writes by default), falling back to latin1 only if
+    the file isn't valid UTF-8 (e.g. files written by older versions of this pipeline).
+    """
+    try:
+        return pd.read_csv(path, encoding='utf-8', **kwargs)
+    except UnicodeDecodeError:
+        return pd.read_csv(path, encoding='latin1', **kwargs)
 
 
 def replace_nulls(df, columns):

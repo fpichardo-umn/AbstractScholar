@@ -106,7 +106,9 @@ def calc_cluster_silhouette_score(cluster_id: int, cluster_idx_map: Dict[int, np
     cluster_articles_idx = cluster_idx_map[cluster_id]
     labels = np.zeros(num_articles)
     labels[cluster_articles_idx] = 1
-    return silhouette_samples(doc_term_mat_dists, labels)[cluster_articles_idx].mean()
+    # metric='precomputed': doc_term_mat_dists is already a distance matrix. Without it,
+    # sklearn treated each row of distances as a feature vector and recomputed euclidean distances.
+    return silhouette_samples(doc_term_mat_dists, labels, metric='precomputed')[cluster_articles_idx].mean()
 
 def calc_cluster_ess(cluster_id: int, cluster_idx_map: Dict[int, np.ndarray], 
                      centroids: Dict[int, np.ndarray], doc_term_mat_xfm: np.ndarray) -> float:
@@ -144,24 +146,13 @@ def gaussian_dampen(x: float, mean: float, sigma: float) -> float:
     from math import exp
     return exp((-1/2) * ((x - mean)/sigma)**2)
 
-def calc_cluster_coherence_score(cluster_id: int, cluster_sizes: Dict[int, int], 
-                                 clusters_silhouette: Dict[int, float], clusters_ess: Dict[int, float], 
-                                 num_articles: int, avg_cluster_score: Dict[int, float]) -> float:
+def calc_cluster_component_scores(cluster_id, cluster_sizes: Dict[int, int], 
+                                  clusters_silhouette: Dict[int, float], clusters_ess: Dict[int, float], 
+                                  num_articles: int, avg_cluster_score: Dict[int, float]) -> List[float]:
     """
-    Calculate the coherence score for a given cluster.
-
-    Args:
-        cluster_id (int): The ID of the cluster.
-        cluster_sizes (Dict[int, int]): Dictionary of cluster sizes.
-        clusters_silhouette (Dict[int, float]): Dictionary of cluster silhouette scores.
-        clusters_ess (Dict[int, float]): Dictionary of cluster ESS scores.
-        num_articles (int): Total number of articles.
-        avg_cluster_score (Dict[int, float]): Dictionary of average cluster scores.
-
-    Returns:
-        float: The coherence score for the cluster.
+    Raw (unnormalized) coherence components for one cluster:
+    [size, ESS, silhouette, graph clustering coefficient].
     """
-    
     num_clusters = len(cluster_sizes)
     cluster_size = cluster_sizes[cluster_id]
     mean_size = num_articles / num_clusters
@@ -179,14 +170,32 @@ def calc_cluster_coherence_score(cluster_id: int, cluster_sizes: Dict[int, int],
     # Graph clustering coefficient component
     graph_coeff_score = np.log1p(avg_cluster_score[cluster_id])
     
-    # Normalize scores
-    scores = [size_score, ess_score, silhouette_score, graph_coeff_score]
-    normalized_scores = [score / max(scores) for score in scores]
+    return [size_score, ess_score, silhouette_score, graph_coeff_score]
+
+
+def calc_coherence_scores(cluster_ids, cluster_sizes: Dict[int, int], 
+                          clusters_silhouette: Dict[int, float], clusters_ess: Dict[int, float], 
+                          num_articles: int, avg_cluster_score: Dict[int, float]) -> Dict:
+    """
+    Coherence score for every cluster in cluster_ids.
+
+    Each component is normalized by its maximum ACROSS clusters, then the four are averaged.
+    (Previously each cluster's components were divided by that cluster's own largest
+    component, so a cluster that was uniformly weak could score as high as a strong one,
+    and scores weren't comparable between clusters.)
+    """
+    cluster_ids = list(cluster_ids)
+    raw = np.array([
+        calc_cluster_component_scores(cid, cluster_sizes, clusters_silhouette, clusters_ess,
+                                      num_articles, avg_cluster_score)
+        for cid in cluster_ids
+    ], dtype=float)
     
-    # Calculate final score with equal weights
-    coherence_score = sum(normalized_scores) / 4
+    col_max = raw.max(axis=0)
+    col_max[col_max == 0] = 1  # avoid dividing by zero if a component is 0 for every cluster
+    normalized = raw / col_max
     
-    return coherence_score
+    return {cid: float(normalized[i].mean()) for i, cid in enumerate(cluster_ids)}
 
 
 def find_elbow_point(sorted_coherence_scores: List[Tuple[int, float]]) -> float:
@@ -216,6 +225,11 @@ def find_elbow_point(sorted_coherence_scores: List[Tuple[int, float]]) -> float:
         direction='decreasing'
     )
     elbow_point = kneedle.elbow
+    
+    if elbow_point is None:
+        # KneeLocator finds no elbow on flat/straight curves; use the median score instead of crashing
+        elbow_point = float(np.median([score for _, score in sorted_coherence_scores]))
+        print(f"No elbow found in coherence scores; using the median score ({elbow_point:.3f}) as the threshold.")
     
     plot_elbow(thresholds, clusters_by_threshold, elbow_point)
     
@@ -330,7 +344,7 @@ def save_cluster_info(group_idx, centroids_infreq_top_terms, sample_titles, clus
     df_dict = dict(zip(df_cols, df_data))
     cluster_df = pd.DataFrame.from_dict(df_dict)
     cluster_csv = op.join('data', 'cluster_info.txt')
-    cluster_df.to_csv(cluster_csv, sep='\t', encoding='iso-8859-1', index=False)
+    cluster_df.to_csv(cluster_csv, sep='\t', encoding='utf-8', index=False)
 
 
 def save_clustered_sample(sample_titles, data):
@@ -349,11 +363,12 @@ def save_clustered_sample(sample_titles, data):
     sample_data = [sample_group, sample_title, sample_abstract, sample_article_idx]
     sample_dict = dict(zip(sample_cols, sample_data))
     sample_df = pd.DataFrame.from_dict(sample_dict)
-    sample_df.to_csv(op.join('data', 'clustered_sample.txt'), sep='\t', encoding='iso-8859-1', index=False)
+    sample_df.to_csv(op.join('data', 'clustered_sample.txt'), sep='\t', encoding='utf-8', index=False)
 
 
 def save_cluster_details(group_idx, centroids_infreq_top_terms, cluster_exemplars, cluster_most_relevant, sample_titles):
-    with open(op.join('data', 'clustered_sample.txt'), 'w', encoding='iso-8859-1') as f:
+    # Own file name: this used to write to clustered_sample.txt and overwrite save_clustered_sample's output
+    with open(op.join('data', 'cluster_details.txt'), 'w', encoding='utf-8') as f:
         for order, cluster in enumerate(group_idx):
             f.write(f'Cluster {cluster}, Coherence Rank {order+1}:\n')
             f.write('Terms: ')
@@ -453,6 +468,8 @@ assert all(size > 0 for size in cluster_sizes.values()), "Found clusters with ze
 # Calculate centroids and distances
 centroids = make_centroids(cluster_names, cluster_idx_list, doc_term_mat_xfm)
 doc_term_mat_dists = cosine_distances(doc_term_mat_xfm)
+doc_term_mat_dists = np.clip(doc_term_mat_dists, 0, None)  # remove tiny negative float error
+np.fill_diagonal(doc_term_mat_dists, 0)                     # 'precomputed' silhouette requires an exact-zero diagonal
 
 # Calculate silhouette scores and ESS
 clusters_silhouette = {
@@ -466,13 +483,10 @@ clusters_ess = {
 }
 
 # Calculate coherence scores
-clusters_coherence_score = {
-    key: calc_cluster_coherence_score(
-        key, cluster_sizes, clusters_silhouette, clusters_ess, 
-        data.shape[0], avg_cluster_score
-    )
-    for key in cluster_names
-}
+clusters_coherence_score = calc_coherence_scores(
+    cluster_names, cluster_sizes, clusters_silhouette, clusters_ess,
+    data.shape[0], avg_cluster_score
+)
 
 sorted_coherence_scores = sorted(clusters_coherence_score.items(), key=lambda x: x[1], reverse=True)
 
@@ -542,13 +556,10 @@ if merged_centroids:
 
     updated_avg_cluster_score = aggregate_avg_cluster_score(merged_clusters_info, avg_cluster_score)
 
-    updated_clusters_coherence_score = {
-        cluster_id: calc_cluster_coherence_score(
-            cluster_id, updated_cluster_sizes_dict, updated_clusters_silhouette,
-            updated_clusters_ess, data.shape[0], updated_avg_cluster_score
-        )
-        for cluster_id in updated_clusters_silhouette.keys()
-    }
+    updated_clusters_coherence_score = calc_coherence_scores(
+        updated_clusters_silhouette.keys(), updated_cluster_sizes_dict, updated_clusters_silhouette,
+        updated_clusters_ess, data.shape[0], updated_avg_cluster_score
+    )
 
     update_sorted_coherence_scores = sorted(
         updated_clusters_coherence_score.items(), key=lambda x: x[1], reverse=True
