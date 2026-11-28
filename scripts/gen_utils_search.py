@@ -374,7 +374,7 @@ def remove_standard_text_entry(entry, config):
     header_patterns = [re.compile(pat) for pat in header_list]
 
     # if markdown is used in abstracts, set markdown=True
-    entry = clean_abstract(entry, header_patterns, markdown=config.get('markdown', False))
+    entry = clean_abstract(str(entry), header_patterns, markdown=config.get('markdown', False))
 
     return entry
 

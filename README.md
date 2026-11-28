@@ -11,6 +11,7 @@ A systematic review assistant that combines automated computational methods with
 - **ML-Assisted Relevance Sorting**: Uses ensemble classification to prioritize articles
 - **Structured Review Process**: Clear manual review steps with guided CSV templates
 - **Comprehensive Logging**: Tracks all automated decisions and manual reviews
+- **Optional Snowball Search** (extra): Follows reference/citation links from your included articles to find candidates your search missed
 
 ## Pipeline Overview
 
@@ -40,7 +41,7 @@ A systematic review assistant that combines automated computational methods with
 
 ## Manual Review Integration
 
-The pipeline integrates expert review at critical decision points:
+Every automated decision is a pre-filled suggestion that you confirm or override. The pipeline pauses for review at these points:
 
 1. **DOI Review**
    - Review automatically retrieved DOIs
@@ -65,7 +66,7 @@ The pipeline integrates expert review at critical decision points:
 ## Prerequisites
 
 - Zotero citation manager
-- Initial dataset exported from Zotero containing:
+- Initial dataset exported from Zotero (as CSV) containing:
   - Title
   - Publication Year
   - Journal
@@ -78,7 +79,7 @@ The pipeline integrates expert review at critical decision points:
   - Abstract
   - DOI
   - Keywords
-- Python 3.8+
+- Python 3.9+
 
 ## Installation
 
@@ -106,16 +107,43 @@ python install_requirements.py
 Note: The installation script will automatically download required NLTK data. If installing manually, you'll need to run:
 ```python
 import nltk
-nltk.download('punkt')
-nltk.download('wordnet')
-nltk.download('stopwords')
+for resource in ['punkt', 'punkt_tab', 'wordnet', 'omw-1.4', 'stopwords']:
+    nltk.download(resource)
 ```
+
+`tensorly` (used only by the snowball extra) is listed at the bottom of `requirements.txt`.
+
+## Project Layout
+
+```
+AbstractScholar/
+├── user_config.txt          # Pipeline settings (edit this)
+├── search_query.txt         # Your original search query (optional, see use_search_query)
+├── data/
+│   └── search_results.csv   # Your Zotero export goes here
+├── scripts/
+│   ├── gen_utils_search.py  # Shared helpers for search processing
+│   ├── gen_utils_text.py    # Shared helpers for text analysis
+│   ├── search_processing/   # Phase 1 scripts
+│   ├── text_analysis/       # Phase 2 scripts
+│   └── extras/snowball/     # Optional snowball citation search
+└── examples/                # Example config, query, and (if generated) sample data and review sheets
+```
+
+Pipeline outputs, logs, and backups are written under `data/`.
 
 ## Pipeline Usage
 
+### Running the scripts
+
+Scripts import each other as `scripts.<module>`, so they must be run **with the project root as the working directory**.
+
+- **Spyder / IPython (recommended):** set the working directory to the project root, open a script, and run it (F5), or use `%run scripts/search_processing/initialize_preproc.py`.
+- **Terminal:** from the project root, run `python -m scripts.search_processing.initialize_preproc` (same pattern for the other scripts). If a script complains it can't find `scripts`, you are not in the project root.
+
 ### Configuration
 
-Edit `user_config.txt` to configure key aspects of the pipeline:
+Edit `user_config.txt` (plain text, `key: value` per line) to configure key aspects of the pipeline:
 
 **File Paths**
 - Input/output locations for search results, preprocessed data, and review files
@@ -124,7 +152,7 @@ Edit `user_config.txt` to configure key aspects of the pipeline:
 
 **Data Processing**
 - Language settings (e.g., "english, spanish")
-- Publication year range (default: 1900-2024)
+- Publication year range
 - Abstract length limits
 - Custom stopwords for text analysis
 
@@ -143,69 +171,56 @@ Edit `user_config.txt` to configure key aspects of the pipeline:
   - Number of iterations
 
 **Optional Features**
-- Search query integration (`use_search_query`)
+- Search query integration (`use_search_query`, reads `search_query.txt`)
 - Pipeline reset options
 - Markdown processing
+- Snowball search settings (`snowball_known_dois_file`, `citation_ret_output`)
 
-A template configuration file is provided with recommended default values. Most users will only need to modify file paths and language settings.
+A template configuration file is provided in `examples/user_config.txt` with recommended default values. Most users will only need to modify file paths and language settings.
 
-### Search Processing Pipeline
-```bash
-# Initial data preparation
-python initialize_preproc.py
---> Review missing DOIs in doi_manual_review.csv
-    Mark entries as:
-    - Update (U): DOI found
-    - Remove (R): Invalid entry
-    - Grey (G): Grey literature
+### Phase 1: Search Processing (`scripts/search_processing/`)
 
-# Retrieve missing metadata
-python data_retrieval.py
---> Review entries in manual_data_retrieval.csv
-    Provide missing information for incomplete entries
+Run in this order:
 
-# Flag potential duplicates
-python duplicate_review.py
---> Review flagged entries in duplicates_review.csv
-    Mark entries as:
-    - Keep (K): Not a duplicate
-    - Remove (R): Duplicate to remove
-    - Merge (M): Merge information
+1. `initialize_preproc.py`
+   - Review missing DOIs in `doi_manual_review.csv`, marking entries as Update (U: DOI found), Remove (R: invalid entry), or Grey (G: grey literature)
+2. `data_retrieval.py`
+   - Review `manual_data_retrieval.csv` and fill in missing information for incomplete entries
+3. `duplicate_review.py`
+   - Review `duplicates_review.csv`, marking entries as Keep (K: not a duplicate), Remove (R: duplicate to remove), or Merge (M: merge information)
+4. `duplicate_resolution.py`
+   - Applies your duplicate decisions
+5. `final_qc_preproc.py`
+   - Quality control checks; review any flagged entries in `preprocessed_data.csv`
 
-# Process duplicate decisions
-python duplicate_resolution.py
+### Phase 2: Text Analysis (`scripts/text_analysis/`)
 
-# Quality control checks
-python final_qc_preproc.py
---> Review flagged entries in preprocessed_data.csv
-```
+Run in this order:
 
-### Text Analysis Pipeline
-```bash
-# Text preprocessing
-python preprocess_abstracts.py
+1. `preprocess_abstracts.py`
+   - TF-IDF + LSA text preprocessing
+2. `cluster_graph.py`
+   - Topic clustering
+3. `define_clusters.py`
+   - Review `text_review_clusters.csv`, marking clusters as Relevant (R), Irrelevant (I), or Borderline (B)
+4. `train_article_group.py`
+   - Trains the relevance classifier; review `categorized_articles.csv`, marking articles Keep (K) or Drop (D)
+5. `process_user_categorizations.py`
+   - Applies your final decisions and writes a new versioned `preprocessed_data_vN.csv`
 
-# Topic clustering
-python cluster_graph.py
+### Extra: Snowball Search (`scripts/extras/snowball/`)
 
-# Define topic groups
-python define_clusters.py
---> Review clusters in text_review_clusters.csv
-    Mark clusters as:
-    - Relevant (R)
-    - Irrelevant (I)
-    - Borderline (B)
+Optional. Starting from the DOIs you have already processed, this retrieves their references and citing articles and runs them through the same preprocessing and clustering ideas, so you can screen new candidates.
 
-# Train relevance classifier
-python train_article_group.py
---> Review article categorizations in categorized_articles.csv
-    Mark articles to:
-    - Keep (K)
-    - Drop (D)
+1. `ref_citations_retrieval.py` - pulls references/citations (CrossRef, OpenCitations, Semantic Scholar, Dimensions)
+2. `data_retrieval_core.py` - retrieves metadata for the new candidates, skipping DOIs listed in `snowball_known_dois_file`
+3. `preprocess_abstracts.py` and `cluster_graph.py` - text preprocessing and clustering of the candidates (requires `tensorly`)
 
-# Process final decisions
-python process_user_categorizations.py
-```
+This extra is less polished than the main pipeline; expect to adjust paths in `user_config.txt`.
+
+## Examples
+
+The `examples/` folder contains a sample `user_config.txt` and `search_query.txt`. If sample data has been generated, it also holds `search_results_sample.csv` (a small subset of the input format) and `review_sheets/`, showing what each review CSV looks like once filled in.
 
 ## Citation
 

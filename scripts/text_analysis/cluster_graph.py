@@ -378,7 +378,7 @@ def cluster_graphs(edist, max_edist):
             - networkx.Graph: The graph with only strong connections.
     """
     
-    G = nx.from_numpy_matrix(edist)
+    G = nx.from_numpy_array(edist)
     
     strong_connection = [(u, v) for (u, v, d) in G.edges(data=True) if d['weight'] < max_edist]
     G_strong = nx.Graph()

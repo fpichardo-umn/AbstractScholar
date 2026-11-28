@@ -54,3 +54,8 @@ text_review_clusters_csv:./data/text_review_clusters.csv
 use_search_query: True
 search_query_file: ./search_query.txt
 clustered_core_data_txt: ./data/text_core/clustered_data.txt
+extract_idx_file: ./data/extract_idx.txt
+citation_analysis_output: ./data/search_core/citation_analysis_results.csv
+citation_ret_output: ./data/search_core/citation_retrieval.csv
+snowball_known_dois_file: ./data/backup/preprocessed_backup_auto_data_ret.csv
+clustered_core_data2_txt: ./data/search_core/clustered_data_post_ext.txt

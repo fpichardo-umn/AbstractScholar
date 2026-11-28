@@ -59,7 +59,7 @@ def clean_text(txt):
     
     non_printable_chars = ['\n', '\t', '‐']
     for to_remove in non_printable_chars:
-        txt = txt.replace(to_remove, ' ')
+        txt = str(txt).replace(to_remove, ' ')
 
     txt = ' '.join(txt.split())
     txt = str.encode(txt, 'ascii', 'ignore')
@@ -102,14 +102,12 @@ def preprocess_data(data):
     
     data['abstract'] = data['abstract'].fillna('')
     #data = data[data.abstract.apply(len) > 50]
-    data = data.drop_duplicates('title').reset_index(drop=True)
+    #data = data.drop_duplicates('title').reset_index(drop=True)
     pd_idx = data.index.tolist()
 
-    keywords = clean_column(data.keywords)
     authors = clean_column(data.authors.apply(clean_text))
-    journals = clean_column(data.journal)
 
-    docs = data.loc[pd_idx, 'abstract'] + ' ' + data.loc[pd_idx, 'title'] + ' ' + keywords + ' ' + authors + ' ' + journals
+    docs = data.loc[pd_idx, 'abstract'] + ' ' + data.loc[pd_idx, 'title'] + ' ' + authors
     clean_docs = [remove_punc(doc.lower()) for doc in docs]
     clean_docs = [clean_nums(doc) for doc in clean_docs]
     clean_docs = [word_tokenize(doc) for doc in clean_docs]
@@ -274,7 +272,10 @@ def perform_svd(doc_term_mat, max_svd_components, plot_svd=True):
 
 # Load preprocessed data
 config = load_user_config()
-data = load_data(config)
+
+
+citations_data_path = config.get('citation_ret_output', './data/search_core/citation_retrieval.csv')
+data = pd.read_csv(citations_data_path)
 
 # Get the configuration parameters
 ngram_range = tuple(map(int, config.get('ngram_range', '1, 4').split(',')))
