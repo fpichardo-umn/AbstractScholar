@@ -5,3 +5,4 @@
 **/large_files/
 **/_to_delete/
 data/preprocessed_*_*
+data/api_cache/

@@ -314,7 +314,7 @@ def group_abstracts_ensemble(data, doc_term_mat_xfm, best_k, num_groupings, kmea
         
         agg_labels = to_printable(agg.labels_)
 
-        combined_labels = np.core.defchararray.add(np.core.defchararray.add(kmeans_labels, dbscan_labels), agg_labels)
+        combined_labels = np.char.add(np.char.add(kmeans_labels, dbscan_labels), agg_labels)
 
         data['group_strs'] = data['group_strs'].values + combined_labels
 
@@ -873,6 +873,8 @@ preprocess_pickle_filename = normalize_path(config.get('preprocess_pickle', './d
 edist_abstract_pickle_filename = normalize_path(config.get('edist_abstract_pickle', './data/text_analysis/large_files/edist.pickle'))
 
 clustered_core_data_txt = normalize_path(config.get('clustered_core_data_txt', './data/text_core/clustered_data.txt'))
+# Output file for this script (was used at the end but never defined -> NameError)
+clustered_core_data2_txt = normalize_path(config.get('clustered_core_data2_txt', './data/search_core/clustered_data_post_ext.txt'))
 
 
 # Load preprocessed abstract data

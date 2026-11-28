@@ -2,26 +2,31 @@
 """
 STEP 02: Cluster Graph
 
-This script performs clustering analysis on a dataset of academic articles based on their abstracts. It utilizes Latent Semantic Analysis (LSA) to preprocess and vectorize the text data, and then applies the k-means clustering algorithm to group the articles into clusters. The optimal number of clusters (k) is determined by selecting the value that maximizes the Bayesian Information Criterion (BIC) (other similarity measures available).
-
-To analyze the similarity between clusters, the script calculates pairwise edit distances between cluster assignments. A network graph is constructed using the NetworkX package, where nodes represent documents and edges represent similarities above a specified threshold. The relationships between clusters are visualized in this graph. The resulting clusters are sorted by size and their respective article titles are written to a text file.
+This script groups articles into clusters using an ensemble of clustering runs on the LSA
+vectors from step 01, then links articles that are consistently grouped together.
 
 The script outputs two pickle files:
-1. A file containing the clusters and their average clustering scores
-2. A file containing the network graph
+1. The co-assignment distance matrix (edist)
+2. The clusters, their average clustering scores, and the network graph
 
 And two text files:
-1. A file containing the titles of articles in each cluster
-2. An updated dataset with cluster assignments
+1. The titles of articles in each cluster
+2. The dataset with a 'cluster' column added
 
 Description of Method:
-1. **Preprocessing**: Previous script (step 01) which preprocesses and vectorizes the text data using Latent Semantic Analysis (LSA).
-2. **Clustering**: Multiple values of k are tested using k-means clustering, and the Bayesian Information Criterion (BIC) (or another similarity measure) is used to select the optimal number of clusters.
-3. **Robustness**: To ensure robust clustering results, the k-means clustering process is repeated multiple times. Each document's cluster assignments from different runs are concatenated into a string of digits.
-4. **Edit Distance Calculation**: The pairwise edit distances between these concatenated strings are computed, representing the similarity between the clustering results for each pair of documents.
-5. **Graph Construction**: A network graph is created where each document is a node and edges represent similarities (edit distances) below a specified threshold.
-6. **Cluster Identification**: Graph theory algorithms are used to identify connected components in the graph, corresponding to document clusters. Subgraphs with more than one node are considered clusters.
-7. **Output**: Clusters are sorted by size, and their article titles are written to a text file. Clustering results and the network graph are saved as pickle files.
+1. **Preprocessing**: Step 01 vectorizes the text with Latent Semantic Analysis (LSA).
+2. **Number of clusters (k)**: Several k-selection methods (BIC, smoothed silhouette elbow,
+   agreement between methods) are combined to pick a base k.
+3. **Ensemble**: Many clustering runs (k-means, DBSCAN, agglomerative), each on a random
+   subset of features with a little noise added. Runs where (almost) everything lands in one
+   cluster, or (almost) everything is DBSCAN noise, carry no information and are skipped.
+4. **Co-assignment distance**: For each pair of articles, the fraction of runs that put them
+   in DIFFERENT clusters (0 = always together, 1 = never together).
+5. **Graph Construction**: Articles are nodes; pairs with a distance below a threshold are edges.
+   The threshold is tuned for a reasonable number and size of clusters.
+6. **Cluster Identification**: Connected components with more than one article are clusters.
+   Articles left alone are 'solo' (cluster 999); solos close to a cluster centroid are reassigned.
+7. **Output**: Clusters are sorted by size and their titles written to a text file.
 
 Created on Sat Apr 14 15:19:05 2018
 
@@ -39,14 +44,13 @@ sys.path.append(scripts_dir)
 from scripts.gen_utils_text import *
 
 # Script specific imports
-import Levenshtein
 import networkx as nx
-from difflib import SequenceMatcher
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import distance
 from scipy.interpolate import UnivariateSpline
 from scipy.special import expit
-from sklearn.cluster import KMeans, DBSCAN, AgglomerativeClustering, SpectralClustering
-from sklearn.mixture import GaussianMixture
+from sklearn.cluster import KMeans, DBSCAN, AgglomerativeClustering
 from sklearn.metrics.cluster import silhouette_score, calinski_harabasz_score
 from sklearn.neighbors import NearestNeighbors
 from sklearn.metrics import adjusted_rand_score
@@ -94,7 +98,7 @@ def compute_bic(kmeans, X):
     return BIC
 
 
-def kmeans_test_grouping(data_vector, ncluster_max, ncluster_min, kmeans_init='random', n_init=30, sim='bic'):
+def kmeans_test_grouping(data_vector, ncluster_max, ncluster_min, kmeans_init='random', n_init=10, sim='bic'):
     """
     Performs k-means clustering on the given data vector and returns the optimal number of clusters based on the specified similarity measure.
 
@@ -103,7 +107,7 @@ def kmeans_test_grouping(data_vector, ncluster_max, ncluster_min, kmeans_init='r
         ncluster_max (int): The maximum number of clusters to consider.
         ncluster_min (int): The minimum number of clusters to consider.
         kmeans_init (str, optional): The method to initialize the centroids. Defaults to 'random'.
-        n_init (int, optional): The number of times the k-means algorithm will be run with different centroid seeds. Defaults to 30.
+        n_init (int, optional): The number of times the k-means algorithm will be run with different centroid seeds. Defaults to 10.
         sim (str, optional): The similarity measure to determine the optimal number of clusters. Can be 'bic' (Bayesian Information Criterion), 'sil' (Silhouette Score), or 'cal' (Calinski-Harabasz Score). Defaults to 'bic'.
 
     Returns:
@@ -127,12 +131,10 @@ def kmeans_test_grouping(data_vector, ncluster_max, ncluster_min, kmeans_init='r
             raise ValueError("Invalid similarity measure. Please choose one of 'bic', 'sil', or 'cal'.")
         ns.append(k)
 
-    #print(ns[scores.index(max(scores))])
-
     return ns, scores
 
 
-def test_groups(data_vector, iterations=10, max_k=30, min_k=2, kmeans_init='random', n_init=30, sim='bic'):
+def test_groups(data_vector, iterations=10, max_k=30, min_k=2, kmeans_init='random', n_init=10, sim='bic'):
     """
     Test different groupings using k-means clustering algorithm.
 
@@ -142,7 +144,8 @@ def test_groups(data_vector, iterations=10, max_k=30, min_k=2, kmeans_init='rand
         max_k (int, optional): The maximum number of clusters to test. Defaults to 30.
         min_k (int, optional): The minimum number of clusters to test. Defaults to 2.
         kmeans_init (str, optional): The method to initialize the k-means algorithm. Defaults to 'random'.
-        n_init (int, optional): The number of times the k-means algorithm will be run with different centroid seeds. Defaults to 30.
+        n_init (int, optional): k-means restarts per fit. Defaults to 10 (the `iterations`
+            repeats already average over random starts, so more restarts mostly cost time).
         sim (str, optional): The similarity measure to use for selecting the best number of clusters. Defaults to 'bic'.
 
     Returns:
@@ -153,9 +156,7 @@ def test_groups(data_vector, iterations=10, max_k=30, min_k=2, kmeans_init='rand
     for i in range(iterations):
         ns, scores = kmeans_test_grouping(data_vector, max_k, min_k,
                                           kmeans_init=kmeans_init, n_init=n_init, sim=sim)
-        n = ns[scores.index(max(scores))]
-
-        best_ns += [n]
+        best_ns.append(ns[scores.index(max(scores))])
 
     return best_ns
 
@@ -266,145 +267,155 @@ def determine_best_k_master(doc_term_mat_xfm, group_iterations, kmeans_init, kme
         return best_k
 
 
-def group_abstracts_ensemble(data, doc_term_mat_xfm, best_k, num_groupings, kmeans_init, k_n_init):
-    to_printable = np.vectorize(lambda idx: string.printable[idx % len(string.printable)])
-    data['group_strs'] = ''
-    _, n_features = doc_term_mat_xfm.shape
+def is_degenerate(labels, max_share=0.9):
+    """
+    True if a clustering run carries (almost) no information: at least `max_share` of the
+    articles are DBSCAN noise (-1), or a single cluster holds at least `max_share` of them.
+    """
+    if np.mean(labels == -1) >= max_share:
+        return True
+    clustered = labels[labels >= 0]
+    return clustered.size > 0 and np.bincount(clustered).max() >= max_share * len(labels)
 
-    # Estimate initial eps for DBSCAN
-    initial_eps = estimate_dbscan_eps(doc_term_mat_xfm)*.7
 
-    progress_every = max(1, myround(int(num_groupings // 10)))
+def noise_as_singletons(labels):
+    """
+    Give every DBSCAN noise point (-1) its own label.
+    (Previously all noise points shared one label, so articles DBSCAN couldn't place
+    counted as 'grouped together' with each other in every run.)
+    """
+    labels = labels.copy()
+    noise = labels == -1
+    labels[noise] = labels.max() + 1 + np.arange(noise.sum())
+    return labels
+
+
+def estimate_dbscan_eps(X, min_samples):
+    """
+    Median distance from each article to its `min_samples`-th nearest neighbour: with this eps,
+    roughly half the articles are DBSCAN core points.
+    (Previously the median distance to the NEAREST neighbour, computed once on the full
+    feature set and shrunk by 0.7. Runs use 65% of the features, so distances are smaller
+    there, but the nearest-neighbour eps was so small that most runs were all noise.)
+    """
+    distances, _ = NearestNeighbors(n_neighbors=min_samples + 1).fit(X).kneighbors(X)
+    return np.median(distances[:, min_samples])  # column 0 is the article itself
+
+
+def group_abstracts_ensemble(doc_term_mat_xfm, best_k, num_groupings, kmeans_init, k_n_init):
+    """
+    Run `num_groupings` rounds of k-means, DBSCAN and agglomerative clustering, each round on
+    a random 65% of the LSA features plus a little noise.
+
+    Returns:
+        np.ndarray (n_runs x n_articles): one row of cluster labels per informative run.
+        Degenerate runs (see is_degenerate) are skipped and counted.
+    """
+    n_articles, n_features = doc_term_mat_xfm.shape
+    label_runs = []
+    skipped = {'kmeans': 0, 'dbscan': 0, 'agglomerative': 0}
+    eps_scale = [0.8, 1.0, 1.2]            # DBSCAN eps cycles through these multiples
+    linkages = ['ward', 'complete']        # 'single' gave one giant cluster plus singletons
+
+    progress_every = max(1, num_groupings // 10)
     for a in range(num_groupings):
         if a % progress_every == 0:
             print(f"Iteration {a}/{num_groupings}")
         
-        # Feature subsampling
-        feature_mask = np.random.choice([True, False], size=n_features, p=[0.65, 0.35])
+        # Feature subsampling plus a little noise
+        feature_mask = np.random.random(n_features) < 0.65
+        X = doc_term_mat_xfm[:, feature_mask]
+        X = X + np.random.normal(0, 0.01, size=X.shape)
+
+        # K-means
+        kmeans_labels = KMeans(n_clusters=best_k, init=kmeans_init, n_init=k_n_init).fit(X).labels_
         
-        # Data perturbation
-        noise = np.random.normal(0, 0.01, size=doc_term_mat_xfm.shape)
+        # DBSCAN, varying min_samples (2-6) and eps
+        min_samples = (a % 5) + 2
+        eps = estimate_dbscan_eps(X, min_samples) * eps_scale[(a // 5) % len(eps_scale)]
+        dbscan_labels = DBSCAN(eps=eps, min_samples=min_samples).fit(X).labels_
         
-        # Combine all transformations
-        doc_term_mat_modified = (doc_term_mat_xfm[:, feature_mask]) + noise[:, feature_mask]
-
-        # K-means (as before)
-        kmeans = KMeans(n_clusters=best_k, init=kmeans_init, n_init=k_n_init).fit(doc_term_mat_modified)
+        # Agglomerative, varying linkage and n_clusters (80%-120% of best_k)
+        n_clusters = max(2, int(best_k * (0.8 + 0.4 * (a / num_groupings))))
+        agg_labels = AgglomerativeClustering(n_clusters=n_clusters, linkage=linkages[a % len(linkages)]).fit(X).labels_
         
-        # DBSCAN with varying parameters
-        min_samples = (a % 5) + 2  # Vary min_samples between 2 and 6
-        eps = initial_eps * (1 + 0.1 * (a // 5))  # Increase eps by 10% every 5 iterations
-        dbscan = DBSCAN(eps=eps, min_samples=min_samples).fit(doc_term_mat_modified)
-        
-        # Agglomerative Clustering with varying parameters
-        linkage = ['ward', 'complete', 'average', 'single'][a % 4]
-        n_clusters = max(2, int(best_k * (0.8 + 0.4 * (a / num_groupings))))  # Vary n_clusters between 80% and 120% of best_k
-        agg = AgglomerativeClustering(n_clusters=n_clusters, linkage=linkage).fit(doc_term_mat_modified)
-        
-        # Process labels
-        kmeans_labels = to_printable(kmeans.labels_)
-        
-        dbscan_labels = dbscan.labels_
-        dbscan_labels[dbscan_labels == -1] = max(dbscan_labels) + 1
-        dbscan_labels = to_printable(dbscan_labels)
-        
-        agg_labels = to_printable(agg.labels_)
+        for name, labels in [('kmeans', kmeans_labels), ('dbscan', dbscan_labels), ('agglomerative', agg_labels)]:
+            if is_degenerate(labels):
+                skipped[name] += 1
+            else:
+                label_runs.append(noise_as_singletons(labels))
 
-        combined_labels = np.core.defchararray.add(np.core.defchararray.add(kmeans_labels, dbscan_labels), agg_labels)
+    print(f"Informative clustering runs: {len(label_runs)} of {3 * num_groupings}. "
+          f"Skipped as degenerate (>=90% noise or in one cluster): {skipped}")
+    if not label_runs:
+        raise RuntimeError("Every clustering run was degenerate; check the LSA output from step 01.")
 
-        data['group_strs'] = data['group_strs'].values + combined_labels
-
-    return data
-
-def estimate_dbscan_eps(X, k=5):
-    neigh = NearestNeighbors(n_neighbors=k)
-    nbrs = neigh.fit(X)
-    distances, indices = nbrs.kneighbors(X)
-    distances = np.sort(distances, axis=0)
-    distances = distances[:,1]
-    return np.median(distances)  # Use median as a robust estimate
+    return np.array(label_runs)
 
 
-def calc_edist(a, b):
-    """Calculate the normalized Levenshtein distance between two strings."""
-    if not a and not b:  # Handle the case where both strings are empty
-        return 0.0
-    levenshtein_distance = Levenshtein.distance(a, b)
-    max_len = max(len(a), len(b))
-    return levenshtein_distance / max_len
-
-
-def gen_edist_matrix(data):
+def gen_edist_matrix(label_runs):
     """
-    Generates an edit distance matrix based on the 'group_strs' column of the given data using the normalized Levenshtein distance.
+    Co-assignment distance: for each pair of articles, the fraction of clustering runs that
+    put them in different clusters (0 = always together, 1 = never together).
+
+    This is the normalized Hamming distance between the articles' label sequences. It replaces
+    the Levenshtein distance between label strings: every article's string had the same length,
+    so the two measures were nearly identical, but Levenshtein had to be computed pair by pair
+    in Python. (The strings also used 100 printable characters, so cluster labels 100 apart
+    looked identical.)
 
     Args:
-        data (pandas.DataFrame): The input data containing the 'group_strs' column.
+        label_runs (np.ndarray): n_runs x n_articles labels from group_abstracts_ensemble.
 
     Returns:
-        numpy.ndarray: The edit distance matrix.
+        numpy.ndarray: n_articles x n_articles distance matrix.
     """
-    num_arts = len(data)
-    edist = np.zeros((num_arts, num_arts))
-    group_strs = data['group_strs'].tolist()  # Assuming 'group_strs' is the column name
-
-    for i in range(num_arts):
-        if i % 100 == 0:
-            print(i)  # Progress indication
-        for j in range(i + 1, num_arts):
-            edist[i, j] = calc_edist(group_strs[i], group_strs[j])
-
-    # Use the computed upper triangle to fill the lower triangle
-    lower_tri = np.tril_indices_from(edist, -1)
-    edist[lower_tri] = edist.T[lower_tri]
-
-    # Set the diagonal values to 1.0
-    np.fill_diagonal(edist, 0)
-
+    n_runs, n_articles = label_runs.shape
+    edist = np.zeros((n_articles, n_articles), dtype=np.float32)
+    for labels in label_runs:
+        edist += labels[:, None] != labels[None, :]
+    edist /= n_runs
     return edist
+
+
+def components_below(edist, max_edist):
+    """
+    Groups of articles connected by distances below max_edist (connected components).
+    Returns a list of index arrays, one per group, including single-article groups.
+    """
+    close = edist < max_edist
+    np.fill_diagonal(close, False)
+    n_groups, group_of = connected_components(csr_matrix(close), directed=False)
+    return [np.where(group_of == g)[0] for g in range(n_groups)]
 
 
 def cluster_graphs(edist, max_edist):
     """
-    Cluster graphs based on the edit distance matrix and maximum edit distance threshold.
+    Cluster graphs based on the distance matrix and maximum distance threshold.
 
     Args:
-        edist (numpy.ndarray): The edit distance matrix.
-        max_edist (float): The maximum edit distance threshold.
+        edist (numpy.ndarray): The distance matrix.
+        max_edist (float): The maximum distance threshold.
 
     Returns:
         tuple: A tuple containing the following:
-            - list: A list of clusters, where each cluster is a subgraph of the original graph.
-            - list: A list of solo nodes, where each solo node is a subgraph of the original graph.
-            - networkx.Graph: The graph with only strong connections.
+            - list: clusters (networkx subgraphs with more than one article), largest first.
+            - list: solo article indices (no distance below the threshold).
+            - networkx.Graph: graph of the strong connections.
+    
+    (Pairs at distance exactly 0, i.e. always clustered together, are now edges too.
+    nx.from_numpy_array skips zero entries, so those pairs used to be left unconnected.)
     """
+    close = np.triu(edist < max_edist, k=1)
+    rows, cols = np.nonzero(close)
     
-    G = nx.from_numpy_array(edist)
-    
-    strong_connection = [(u, v) for (u, v, d) in G.edges(data=True) if d['weight'] < max_edist]
     G_strong = nx.Graph()
-    G_strong.add_edges_from(strong_connection)
+    G_strong.add_weighted_edges_from(zip(rows.tolist(), cols.tolist(), edist[rows, cols].tolist()))
     
-    all_components = list(nx.connected_components(G_strong))
+    clusters = [G_strong.subgraph(nodes) for nodes in nx.connected_components(G_strong)]
+    clusters = sorted(clusters, key=len, reverse=True)
     
-    nodes_in_cluster_list = []
-    clusters = []
-    solo = []
-    
-    for nodes in all_components:
-        sub_graph = G_strong.subgraph(nodes)
-        
-        nodes_in_cluster_list += list(nodes)
-        
-        if len(sub_graph.nodes()) > 1:
-            clusters.append(sub_graph)
-        else:
-            solo.append(sub_graph)
-    
-    clusters = sorted(clusters, key=lambda x: len(x), reverse=True)
-    
-    # Add remaining nodes to the solo list
-    solo += [node for node in list(G.nodes) if node not in nodes_in_cluster_list]
+    solo = [node for node in range(edist.shape[0]) if node not in G_strong]
     
     return clusters, solo, G_strong
 
@@ -416,7 +427,7 @@ def assign_clusters_to_data(data, clusters, solo):
     Args:
         data (DataFrame): The DataFrame containing the data.
         clusters (list): A list of clusters, where each cluster is represented as a graph.
-        solo (list): A list of solo clusters, where each solo cluster is represented as a graph.
+        solo (list): A list of solo article indices.
 
     Returns:
         DataFrame: The data DataFrame with cluster labels assigned.
@@ -429,8 +440,7 @@ def assign_clusters_to_data(data, clusters, solo):
         article_idx = list(cluster.nodes())
         data.loc[article_idx, 'cluster'] = cluster_idx
     
-    for solo_node in solo:
-        data.loc[solo_node, 'cluster'] = 999  # Use 999 for solo clusters
+    data.loc[solo, 'cluster'] = 999  # Use 999 for solo articles
 
 
 def write_cluster_titles(data, clusters, cluster_titles_txt):
@@ -486,6 +496,11 @@ def calculate_adaptive_threshold(n_samples, best_k, num_groupings):
 
 
 def optimize_max_edist(edist, initial_max_edist, data_percentile, data_size):
+    """
+    Try a range of distance thresholds and keep the one with the best cluster count/size score.
+    Candidates are scored with fast connected components; the networkx graphs are only built
+    for the chosen threshold.
+    """
     # Generate a range of max_edist values to test
     # Flatten the matrix and filter out 1s and 0s
     filtered_edist = edist[(edist != 1) & (edist != 0)]
@@ -496,34 +511,30 @@ def optimize_max_edist(edist, initial_max_edist, data_percentile, data_size):
                                 0.025) # usually want lower values
     
     best_score = float('-inf')
-    best_max_edist = initial_max_edist
-    best_clusters = None
-    best_solo = None
-    best_G_strong = None
+    best_max_edist = None
     
     max_cluster_size = data_size ** 0.6  # Maximum cluster size
     ideal_cluster_size = data_size / np.log(data_size)  # Target average cluster size
     cluster_num_required = np.log(data_size/2)
 
     for test_max_edist in max_edist_range:
-        clusters, solo, G_strong = cluster_graphs(edist, test_max_edist)
+        groups = components_below(edist, test_max_edist)
+        cluster_sizes = [len(g) for g in groups if len(g) > 1]
+        num_solo = sum(1 for g in groups if len(g) == 1)
         
         # Require reasonable number of clusters
-        len_clusters = len(clusters)
+        len_clusters = len(cluster_sizes)
         if len_clusters < cluster_num_required:
             continue
         
-        # Calculate score: prioritize number of clusters, then minimize solo articles
-        len_solo = len(solo)*2 if len(solo) > 0 else len_clusters # Penalize no solo articles (usually a single cluster)
-        
-        # Calculate cluster sizes
-        cluster_sizes = [len(cluster) for cluster in clusters]
+        # Penalize no solo articles (usually a single cluster)
+        len_solo = num_solo*2 if num_solo > 0 else len_clusters
         
         # Penalize oversized clusters
         oversize_penalty = sum(max(0, size - max_cluster_size)**2 for size in cluster_sizes)
         
         # Penalize deviation from ideal size
-        size_variance_penalty = sum((size - ideal_cluster_size)**2 for size in cluster_sizes) / len(clusters)
+        size_variance_penalty = sum((size - ideal_cluster_size)**2 for size in cluster_sizes) / len_clusters
         
         # Combine penalties
         size_penalty = (oversize_penalty * 10) + size_variance_penalty  # Weigh oversize penalty more heavily
@@ -534,16 +545,14 @@ def optimize_max_edist(edist, initial_max_edist, data_percentile, data_size):
         if score > best_score:
             best_score = score
             best_max_edist = test_max_edist
-            best_clusters = clusters
-            best_solo = solo
-            best_G_strong = G_strong
 
-    if best_clusters is None:
+    if best_max_edist is None:
         # No tested value produced enough clusters; fall back to the initial threshold
         print("Warning: no max_edist in the search range met the cluster-count requirement; "
               f"using the initial value {initial_max_edist:.3f}.")
         best_max_edist = initial_max_edist
-        best_clusters, best_solo, best_G_strong = cluster_graphs(edist, initial_max_edist)
+
+    best_clusters, best_solo, best_G_strong = cluster_graphs(edist, best_max_edist)
 
     print(f"Optimized max_edist: {best_max_edist}")
     print(f"Number of clusters: {len(best_clusters)}")
@@ -552,27 +561,30 @@ def optimize_max_edist(edist, initial_max_edist, data_percentile, data_size):
     return best_clusters, best_solo, best_G_strong, best_max_edist
 
 
-def reassign_solos(data, doc_term_mat_xfm, clusters, solo, G_strong):
+def reassign_solos(data, doc_term_mat_xfm, clusters, solo, G_strong, member_quantile=0.9):
+    """
+    Move a solo article into its closest cluster if it is about as close to that cluster's
+    centroid as the cluster's own members are: at most the `member_quantile` (90th percentile)
+    of the members' distances to the centroid. Otherwise it stays solo (cluster 999).
+
+    (The old cutoff was a quantile of ALL solo-to-cluster distances pooled together. Each
+    solo's distance to its NEAREST cluster is almost always below that, so nearly every
+    solo was reassigned, however far it was from the cluster.)
+    """
     print(f"Initial number of solo articles: {len(solo)}")
     
-    # Calculate cluster centroids
-    cluster_centroids = {}
-    for cluster_idx, cluster in enumerate(clusters):
-        cluster_docs = doc_term_mat_xfm[list(cluster.nodes())]
-        cluster_centroids[cluster_idx] = np.mean(cluster_docs, axis=0)
+    if not solo or not clusters:
+        return data, [nx.Graph(cluster) for cluster in clusters], solo, G_strong
     
-    # Function to calculate distance (using cosine similarity) between a document and cluster centroid
-    def doc_cluster_distance(doc, centroid):
-        return 1 - cosine_similarity(doc.reshape(1, -1), centroid.reshape(1, -1))[0][0]
+    # Cosine distance from every solo article to every cluster centroid (one matrix operation)
+    centroids = np.array([doc_term_mat_xfm[list(cluster.nodes())].mean(axis=0) for cluster in clusters])
+    distances = 1 - cosine_similarity(doc_term_mat_xfm[solo], centroids)
     
-    # Calculate distances for all solo articles to all clusters
-    distances = np.zeros((len(solo), len(clusters)))
-    for idx, solo_idx in enumerate(solo):
-        solo_doc = doc_term_mat_xfm[solo_idx].reshape(1, -1)
-        distances[idx, :] = [doc_cluster_distance(solo_doc, centroid) for centroid in cluster_centroids.values()]
-    
-    # Calculate assignment threshold
-    assignment_threshold = get_assignment_threshold(distances, data.shape[0])
+    # Each cluster's cutoff: how far its own members typically are from its centroid
+    cluster_cutoffs = np.array([
+        np.quantile(1 - cosine_similarity(doc_term_mat_xfm[list(cluster.nodes())], centroids[[c]]).ravel(), member_quantile)
+        for c, cluster in enumerate(clusters)
+    ])
     
     # Prepare new clusters
     new_clusters = [nx.Graph(cluster) for cluster in clusters]
@@ -580,34 +592,25 @@ def reassign_solos(data, doc_term_mat_xfm, clusters, solo, G_strong):
     # Reassign solo articles
     reassigned = 0
     new_solo = []
+    cluster_col = data.columns.get_loc('cluster')
     for idx, solo_idx in enumerate(solo):
         closest_cluster = np.argmin(distances[idx])
-        min_distance = distances[idx, closest_cluster]
         
-        if min_distance < assignment_threshold:
+        if distances[idx, closest_cluster] <= cluster_cutoffs[closest_cluster]:
             # Reassign to closest cluster
-            data.iloc[solo_idx, data.columns.get_loc('cluster')] = closest_cluster
-            new_clusters[closest_cluster].add_node(solo_idx)
-            G_strong.add_node(solo_idx)
-            G_strong.add_edge(solo_idx, list(new_clusters[closest_cluster].nodes())[0])  # Connect to first node in cluster
+            data.iloc[solo_idx, cluster_col] = closest_cluster
+            first_node = next(iter(new_clusters[closest_cluster].nodes()))
+            new_clusters[closest_cluster].add_edge(solo_idx, first_node)  # Connect to first node in cluster
+            G_strong.add_edge(solo_idx, first_node)
             reassigned += 1
         else:
             new_solo.append(solo_idx)
-            data.iloc[solo_idx, data.columns.get_loc('cluster')] = 999  # Ensure it's marked as solo
+            data.iloc[solo_idx, cluster_col] = 999  # Ensure it's marked as solo
     
     print(f"Reassigned {reassigned} out of {len(solo)} solo articles.")
     print(f"New number of solo articles: {len(new_solo)}")
     
     return data, new_clusters, new_solo, G_strong
-
-
-def get_assignment_threshold(distances, data_size):
-    base_quantile = 1 / np.log10(data_size**2)
-    adjusted_quantile = np.clip(base_quantile, 0.05, 0.5)  # Ensure quantile is between 5% and 30%
-    return np.quantile(distances, adjusted_quantile)
-
-def myround(x, base=5):
-    return base * round(x/base)
 
 
 ####
@@ -628,18 +631,14 @@ print(f"Random seed: {random_seed}")
 dataset_size_threshold = 500
 
 # Get the configuration parameters
-cluster_metic = config.get('cluster_metic', 'euclidean')
 kmeans_init = config.get('kmeans_init', 'k-means++')
 kmeans_sim = config.get('kmeans_sim', 'bic')
-kmeans_max_k = int(config.get('kmeans_max_k', 50))
-ncluster_max = int(config.get('ncluster_max', 60))
 num_groupings = int(config.get('num_groupings_small', 100)) if data.shape[0] < dataset_size_threshold else int(config.get('num_groupings_large', 35))
-k_n_init = int(config.get('k_n_init', 35))
+k_n_init = int(config.get('k_n_init', 10))
 group_iterations = int(config.get('group_iterations', 10))
-max_edist = float(config.get('max_edist', 0.2))
 preprocess_pickle_filename = normalize_path(config.get('preprocess_pickle', './data/text_analysis/large_files/preprocessed_abstracts.pickle'))
 edist_abstract_pickle_filename = normalize_path(config.get('edist_abstract_pickle', './data/text_analysis/large_files/edist.pickle'))
-cluster_titles_txt = normalize_path(config.get('cluster_titles_txt', './data/text_analysis/clustered_data.txt'))
+cluster_titles_txt = normalize_path(config.get('cluster_titles_txt', './data/text_analysis/clustered_titles.txt'))
 clustered_data_txt = normalize_path(config.get('clustered_data_txt', './data/text_analysis/clustered_data.txt'))
 clusters_pickle_filename = normalize_path(config.get('clusters_pickle', './data/text_analysis/large_files/clusters.pickle'))
 
@@ -650,12 +649,13 @@ latent_sa, doc_term_mat_xfm, terms = load_from_pickle(preprocess_pickle_filename
 initial_best_k = determine_best_k_master(doc_term_mat_xfm, group_iterations, kmeans_init, kmeans_sim)
 
 best_k = int(max(initial_best_k, np.log2(data.shape[0])*np.e))  # Ensure that the number of clusters is not too small
+print(f"k used for the ensemble: {best_k}")
 
-# Group abstracts with kmeans multiple times
-data = group_abstracts_ensemble(data, doc_term_mat_xfm, best_k, num_groupings, kmeans_init, k_n_init)
+# Cluster the abstracts many times (ensemble)
+label_runs = group_abstracts_ensemble(doc_term_mat_xfm, best_k, num_groupings, kmeans_init, k_n_init)
 
-# Calc and save edit distance matrix
-edist = gen_edist_matrix(data)
+# Calc and save the co-assignment distance matrix
+edist = gen_edist_matrix(label_runs)
 save_to_pickle(edist, edist_abstract_pickle_filename)
 
 # Cluster Graphs
@@ -666,7 +666,7 @@ clusters, solo, G_strong, optimized_max_edist = optimize_max_edist(edist, initia
 # Assign clusters to data
 assign_clusters_to_data(data, clusters, solo)
 
-# Reassing solo articles
+# Reassign solo articles
 data, clusters, solo, G_strong = reassign_solos(data, doc_term_mat_xfm, clusters, solo, G_strong)
 
 # Write cluster titles to a file
@@ -677,5 +677,5 @@ avg_cluster_score = {cluster_idx: nx.algorithms.average_clustering(G_strong.subg
                      for cluster_idx, cluster in enumerate(clusters)}
 
 # Save clustering data
-data.drop('group_strs', axis = 1).to_csv(clustered_data_txt, sep = '\t', encoding='utf-8', index = False)
+data.to_csv(clustered_data_txt, sep = '\t', encoding='utf-8', index = False)
 save_to_pickle([clusters, avg_cluster_score, G_strong], clusters_pickle_filename)

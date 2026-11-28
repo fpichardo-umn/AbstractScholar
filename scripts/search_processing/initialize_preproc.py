@@ -170,23 +170,13 @@ def flag_hollow_entries(df, config):
         The DataFrame with a new column 'hollow_flag' indicating hollow entries.
     """
     
-    from nltk.corpus import stopwords
-    from nltk.tokenize import word_tokenize
-    
-    stop_words = set(stopwords.words('english'))
-    
     try:
         quantile = float(config.get('hollow_quantile', '0.15'))
     except ValueError:
         raise ValueError(f"hollow_quantile value in config file is not a float: {config.get('hollow_quantile')}")
     
-    try:
-        threshold = int(config.get('hollow_quantile_threshold', '5'))
-    except ValueError:
-        raise ValueError(f"hollow_quantile_threshold value in config file is not an integer: {config.get('hollow_quantile_threshold')}")
-    
-    # Calculate non-stop words density
-    df['non_stop_words_density'] = df['abstract'].apply(lambda text: len([word for word in word_tokenize(text) if word.lower() not in stop_words]))
+    # Count of non-stopword tokens in each abstract
+    df['non_stop_words_density'] = count_content_words(df['abstract'])
     
     # Flag hollow entries
     threshold = df['non_stop_words_density'].quantile(quantile)

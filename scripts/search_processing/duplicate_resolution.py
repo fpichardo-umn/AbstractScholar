@@ -59,11 +59,6 @@ sys.path.append(scripts_dir)
 from scripts.gen_utils_search import *
 
 
-def create_combined_string(row):
-    "Create a combined string from the row data"
-    return ' '.join([str(row['year']), row['title'], row['abstract'], row['authors']])
-
-
 def handle_removals(review_df, preprocessed_df, removal_log_df, action_log):
     """
     Handle removals of articles based on review decisions.
@@ -135,14 +130,17 @@ def handle_keeps(review_df, preprocessed_df, removal_log_df, action_log):
     removed_ids = set(removal_log_df['orig_index'].astype(str))
     log_only_cols = [c for c in ['reason_for_removal', 'removal_step', 'dup_doi_cnt'] if c in removal_log_df.columns]
     
+    kept_ids = set(preprocessed_df['orig_index'].astype(str))
+    
     for _, row in keeps.iterrows():
         orig_id = str(row['orig_index'])
-        if orig_id in removed_ids and orig_id not in set(preprocessed_df['orig_index'].astype(str)):
+        if orig_id in removed_ids and orig_id not in kept_ids:
             kept_article = removal_log_df[removal_log_df['orig_index'].astype(str) == orig_id]
             kept_article = kept_article.drop(columns=log_only_cols).iloc[[0]]
             kept_article.index = [orig_id]
             preprocessed_df = pd.concat([preprocessed_df, kept_article])
             removal_log_df = removal_log_df[removal_log_df['orig_index'].astype(str) != orig_id]
+            kept_ids.add(orig_id)
             
             action_log['updated'].append(orig_id)
     
@@ -337,7 +335,7 @@ def detailed_merge(review_df, group_df, preprocessed_df, removal_log_df, config,
     return preprocessed_df, removal_log_df
 
 
-def process_article_duplicates(preprocessed_df, removal_log_df, combined_df, config):
+def process_article_duplicates(preprocessed_df, removal_log_df, config):
     """
     Process article duplicates based on review decisions, handling removals, keeps, and merges.
     
@@ -402,15 +400,8 @@ config = load_user_config()
 
 preprocessed_df, removal_log_df = load_data(config)
 
-# Combined info:
-combined_df = pd.merge(preprocessed_df, removal_log_df, how='outer', on=list(set(preprocessed_df.columns) & set(removal_log_df.columns)), suffixes=('_preprocessed', '_removal'))
-combined_df.fillna('', inplace=True)
-combined_df.index = combined_df.orig_index
-combined_df.index.name = 'index'
-combined_df.sort_index(inplace = True)
-
 # Resolve duplicates
-preprocessed_df, removal_log_df, action_log = process_article_duplicates(preprocessed_df, removal_log_df, combined_df, config)
+preprocessed_df, removal_log_df, action_log = process_article_duplicates(preprocessed_df, removal_log_df, config)
 
 # Define the path and filename
 base_filename = config.get('actions_log_base_json', './data/search_processing/actions_log')

@@ -4,21 +4,27 @@ STEP 04: Train Article Group Classifier
 
 This script performs the following tasks:
 1. Loads preprocessed data and cluster information
-2. Labels articles based on cluster relevance
-3. Trains an ElasticNet classifier to predict article relevance
-4. Predicts relevance for unlabeled articles
+2. Labels articles from your cluster review (R/I/B)
+3. Trains an ensemble of classifiers (random forest, gradient boosting, SVM, naive Bayes,
+   logistic regression) to predict article relevance
+4. Predicts relevance for every article (out-of-fold for labeled articles)
 5. Categorizes articles as Relevant, Irrelevant, or Borderline
-6. Samples articles from each category for review
+6. Exports the articles with pre-filled K/D judgments for your review
 
-The process involves:
-- Using cluster information to label a subset of articles
-- Training a classifier on labeled data
-- Applying the classifier to unlabeled data
-- Using a combination of ML predictions, cluster coherence, and distances to centroids for final categorization
+Features: the LSA vector of the article, plus its highest similarity to an article in a
+Relevant cluster OTHER than its own. (Cluster-membership features such as distance to
+the article's own centroid and its cluster's coherence were removed: they were 0 for every
+unlabeled article and non-zero for every labeled one, so the classifiers learned
+'non-zero means labeled' instead of anything about relevance.)
+
+Performance is estimated with grouped cross-validation: whole clusters are held out
+together, which is the situation the classifiers face for articles outside the clusters you
+labeled. Expect lower numbers than before; the old per-article folds reported ~1.00 because
+the held-out articles' cluster-mates were in the training data.
 
 Output:
-- Prints performance metrics of the classifier
-- Displays samples of articles from each category (Relevant, Borderline, Irrelevant)
+- Prints performance metrics of each classifier
+- categorized_articles.csv with pre-filled K/D judgments
 
 Requirements:
 - Preprocessed document-term matrix and LSA components
@@ -36,16 +42,14 @@ import re
 import pickle
 import pandas as pd
 import numpy as np
-from sklearn.metrics.pairwise import cosine_distances, cosine_similarity
+from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
 from sklearn.cluster import KMeans
 from sklearn.preprocessing import MinMaxScaler
 from sklearn.base import clone
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, BaggingClassifier
-from sklearn.multiclass import OneVsRestClassifier
-from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier, BaggingClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedKFold, StratifiedGroupKFold
 from sklearn.svm import SVC
 from sklearn.naive_bayes import GaussianNB
 
@@ -102,29 +106,45 @@ def label_articles(data, relevant_clusters, irrelevant_clusters, borderline_clus
     print(data['label'].value_counts().to_string())
     return data
 
-def prepare_features(data, doc_term_mat_xfm, group_centroids, normalized_coherences, relevant_clusters):
-    """Prepare features for the classifier."""
-    for cluster_id, centroid in group_centroids.items():
-        indices = merged_clusters_info[cluster_id]['indices']
-        data.loc[indices, 'distance_to_centroid'] = cosine_distances(doc_term_mat_xfm[indices], centroid.reshape(1, -1)).flatten()
-        data.loc[indices, 'coherence_weight'] = normalized_coherences[cluster_id]
-    
-    # Add similarity to relevant clusters feature
-    relevant_indices = data[data['cluster'].astype(str).isin(relevant_clusters)].index
-    
-    if len(relevant_indices) > 0:
-        relevant_vectors = doc_term_mat_xfm[relevant_indices]
-        similarities = cosine_similarity(doc_term_mat_xfm, relevant_vectors)
-        max_similarities = similarities.max(axis=1)
-    else:
+def max_sim_to_other_relevant(doc_term_mat_xfm, clusters, relevant_clusters):
+    """
+    For each article: its highest cosine similarity to an article in a Relevant cluster
+    other than its own.
+
+    Excluding the article's own cluster matters. Previously the article itself counted, so
+    every article in a Relevant cluster scored 1.0 (its similarity to itself) while articles
+    outside the labeled clusters never could; the feature mostly encoded 'is in a Relevant
+    cluster' rather than 'looks like relevant work'.
+    """
+    clusters = np.asarray(clusters).astype(str)
+    is_relevant = np.isin(clusters, relevant_clusters)
+    if not is_relevant.any():
         print("Warning: no clusters were marked Relevant (R); similarity-to-relevant feature set to 0.")
-        max_similarities = np.zeros(doc_term_mat_xfm.shape[0])
+        return np.zeros(doc_term_mat_xfm.shape[0])
     
-    features = np.hstack([
-        doc_term_mat_xfm, 
-        data[['distance_to_centroid', 'coherence_weight']].fillna(0).values,
-        max_similarities.reshape(-1, 1)
-    ])
+    sims = cosine_similarity(doc_term_mat_xfm, doc_term_mat_xfm[is_relevant])
+    same_cluster = clusters[:, None] == clusters[is_relevant][None, :]
+    max_other = np.where(same_cluster, -np.inf, sims).max(axis=1)
+    
+    # Articles in the only Relevant cluster have no 'other' relevant article: for them,
+    # leave out just the article itself
+    no_other = np.isinf(max_other)
+    if no_other.any():
+        sims_without_self = sims.copy()
+        relevant_rows = np.where(is_relevant)[0]
+        sims_without_self[relevant_rows, np.arange(len(relevant_rows))] = -np.inf
+        max_other[no_other] = sims_without_self[no_other].max(axis=1)
+        max_other[np.isinf(max_other)] = 0  # a Relevant cluster with a single article
+        print(f"Note: only one Relevant cluster covers {no_other.sum()} articles; their similarity "
+              "feature leaves out only the article itself.")
+    
+    return max_other
+
+
+def prepare_features(data, doc_term_mat_xfm, relevant_clusters):
+    """Features for the classifier: LSA vector + similarity to other Relevant clusters."""
+    max_similarities = max_sim_to_other_relevant(doc_term_mat_xfm, data['cluster'], relevant_clusters)
+    features = np.hstack([doc_term_mat_xfm, max_similarities.reshape(-1, 1)])
     
     # Explicit mapping (a LabelEncoder sorts alphabetically, which scrambled the
     # probability columns relative to how combine_predictions reads them)
@@ -142,8 +162,11 @@ def predict_proba_fixed(model, X):
 
 
 def build_model(name, classifier, random_state_clf, n_estimators, max_samples, max_features):
-    """Fresh (unfitted) model; everything except LogisticRegression is bagged."""
-    if name == 'lr':
+    """
+    Fresh (unfitted) model. SVM and naive Bayes are bagged. Random forest and gradient
+    boosting are ensembles already, and logistic regression is stable, so they are used as is.
+    """
+    if name not in ('svm', 'nb'):
         return clone(classifier)
     return BaggingClassifier(
         estimator=clone(classifier),
@@ -154,27 +177,58 @@ def build_model(name, classifier, random_state_clf, n_estimators, max_samples, m
     )
 
 
-def train_multiple_classifiers(features, labels, known_mask, random_state_clf, n_splits=5, n_estimators=10, max_samples=0.8, max_features=0.8):
+def fit_and_predict(model, X_train, y_train, X_test):
+    """
+    Fit, then return (probabilities in CLASS_IDS order, predicted class ids).
+    If the training data holds only one class (possible when whole clusters are held out),
+    every test article is predicted as that class.
+    """
+    if len(np.unique(y_train)) < 2:
+        proba = np.zeros((X_test.shape[0], N_CLASSES))
+        proba[:, y_train[0]] = 1
+        return proba, np.full(X_test.shape[0], y_train[0])
+    model.fit(X_train, y_train)
+    return predict_proba_fixed(model, X_test), model.predict(X_test)
+
+
+def make_cv_splits(X_known, y_known, groups, n_splits, random_state_clf):
+    """
+    Cross-validation folds that hold out whole clusters (groups) at a time.
+    Falls back to ordinary stratified folds if there are fewer than 2 labeled clusters.
+    """
+    n_groups = len(np.unique(groups))
+    if n_groups >= 2:
+        cv = StratifiedGroupKFold(n_splits=min(n_splits, n_groups), shuffle=True, random_state=random_state_clf)
+        print(f"Cross-validation: {min(n_splits, n_groups)} folds, whole clusters held out ({n_groups} labeled clusters)")
+        return list(cv.split(X_known, y_known, groups))
+    print("Warning: fewer than 2 labeled clusters, so cross-validation can't hold out whole clusters; "
+          "using per-article folds (the scores below will be optimistic).")
+    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state_clf)
+    return list(cv.split(X_known, y_known))
+
+
+def train_multiple_classifiers(features, labels, known_mask, groups, random_state_clf, n_splits=5, n_estimators=10, max_samples=0.8, max_features=0.8):
     """
     Returns one (n_articles x 3) probability array per classifier:
-    - articles with a cluster label get out-of-fold predictions (never predicted by a model trained on them)
+    - articles with a cluster label get out-of-fold predictions (never predicted by a model trained on
+      them or on their cluster-mates)
     - articles without a label get predictions from a model trained on all labeled articles
+    
+    groups: each article's cluster id (labeled articles are held out cluster by cluster).
     """
     classifiers = [
-        ('rf', RandomForestClassifier(n_estimators=100, random_state=random_state_clf)),
-        ('gb', GradientBoostingClassifier(n_estimators=100, random_state=random_state_clf)),
+        ('rf', RandomForestClassifier(n_estimators=200, random_state=random_state_clf)),
+        # HistGradientBoosting: same idea as GradientBoosting, ~20x faster here
+        ('gb', HistGradientBoostingClassifier(random_state=random_state_clf)),
         ('svm', SVC(probability=True, random_state=random_state_clf)),
         ('nb', GaussianNB()),
-        ('lr', LogisticRegression(random_state=random_state_clf)),
-        ('dt', DecisionTreeClassifier(random_state=random_state_clf)),
-        ('clf', OneVsRestClassifier(RandomForestClassifier(n_estimators=100, random_state=random_state_clf)))
+        ('lr', LogisticRegression(max_iter=1000, random_state=random_state_clf)),
     ]
-    
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state_clf)
     
     known_idx = np.where(known_mask)[0]
     unknown_idx = np.where(~known_mask)[0]
     X_known, y_known = features[known_idx], labels[known_idx]
+    splits = make_cv_splits(X_known, y_known, np.asarray(groups)[known_idx], n_splits, random_state_clf)
     
     all_predictions = []
     f1_scores = []
@@ -183,29 +237,25 @@ def train_multiple_classifiers(features, labels, known_mask, random_state_clf, n
         all_y_test = []
         all_y_pred = []
         
-        for train_index, test_index in skf.split(X_known, y_known):
-            X_train, X_test = X_known[train_index], X_known[test_index]
-            y_train, y_test = y_known[train_index], y_known[test_index]
-            
+        for train_index, test_index in splits:
             model = build_model(name, classifier, random_state_clf, n_estimators, max_samples, max_features)
-            model.fit(X_train, y_train)
+            proba, y_pred = fit_and_predict(model, X_known[train_index], y_known[train_index], X_known[test_index])
             
             # Place fold predictions at the articles' real row positions
-            predictions[known_idx[test_index]] = predict_proba_fixed(model, X_test)
-            all_y_test.extend(y_test)
-            all_y_pred.extend(model.predict(X_test))
+            predictions[known_idx[test_index]] = proba
+            all_y_test.extend(y_known[test_index])
+            all_y_pred.extend(y_pred)
         
         # Articles in clusters you didn't label: train on all labeled articles, then predict
         if len(unknown_idx) > 0:
             model = build_model(name, classifier, random_state_clf, n_estimators, max_samples, max_features)
-            model.fit(X_known, y_known)
-            predictions[unknown_idx] = predict_proba_fixed(model, features[unknown_idx])
+            predictions[unknown_idx], _ = fit_and_predict(model, X_known, y_known, features[unknown_idx])
         
         # Calculate and print performance metrics
         accuracy = accuracy_score(all_y_test, all_y_pred)
-        precision = precision_score(all_y_test, all_y_pred, average='weighted')
-        recall = recall_score(all_y_test, all_y_pred, average='weighted')
-        f1 = f1_score(all_y_test, all_y_pred, average='weighted')
+        precision = precision_score(all_y_test, all_y_pred, average='weighted', zero_division=0)
+        recall = recall_score(all_y_test, all_y_pred, average='weighted', zero_division=0)
+        f1 = f1_score(all_y_test, all_y_pred, average='weighted', zero_division=0)
         f1_scores.append(f1)
 
         print(f"Classifier: {name}")
@@ -220,7 +270,13 @@ def train_multiple_classifiers(features, labels, known_mask, random_state_clf, n
     return all_predictions, f1_scores
 
 
-def combine_predictions(all_predictions, features, group_centroids, normalized_coherences, doc_term_mat_xfm, irrelevant_clusters, f1_scores):
+def cluster_parts(cluster_id):
+    """'merged_3_7' -> ['3', '7']; 5 -> ['5'] (merged clusters are named after their parts)."""
+    cluster_id = str(cluster_id)
+    return cluster_id.split('_')[1:] if cluster_id.startswith('merged') else [cluster_id]
+
+
+def combine_predictions(all_predictions, group_centroids, normalized_coherences, doc_term_mat_xfm, irrelevant_clusters, f1_scores):
     # Calculate weights based on F1 scores
     weights = calculate_weights(f1_scores)
     
@@ -236,7 +292,10 @@ def combine_predictions(all_predictions, features, group_centroids, normalized_c
     prediction_df['classifier_score'] = prediction_df['prob_relevant'] - prediction_df['prob_irrelevant']
     
     # Add distance to nearest irrelevant centroid and its coherence
-    irrelevant_centroids = {cid: group_centroids[cid] for cid in group_centroids.keys() if str(cid) in irrelevant_clusters}
+    # (A merged cluster like 'merged_3_7' counts if its parts are Irrelevant; comparing the
+    # merged name itself to the list of part ids never matched, so those were skipped.)
+    irrelevant_centroids = {cid: centroid for cid, centroid in group_centroids.items()
+                            if all(part in irrelevant_clusters for part in cluster_parts(cid))}
     prediction_df['sim_to_nearest_irrelevant_centroid'] = -np.inf
     prediction_df['nearest_irrelevant_centroid_coherence'] = 0
     
@@ -269,6 +328,8 @@ def combine_predictions(all_predictions, features, group_centroids, normalized_c
 
 def calculate_weights(f1_scores):
     total = sum(f1_scores)
+    if total == 0:
+        return [1 / len(f1_scores)] * len(f1_scores)  # all F1 = 0: weigh classifiers equally
     return [score / total for score in f1_scores]
 
 
@@ -291,17 +352,6 @@ def categorize_articles(prediction_df, random_state_clf):
     )
 
     return prediction_df
-
-def sample_articles(unlabeled_data):
-    """Sample articles from each category."""
-    relevant_sample = unlabeled_data[unlabeled_data['category'] == 'Relevant'][['title', 'abstract']].sample(5)
-    borderline_sample = unlabeled_data[unlabeled_data['category'] == 'Borderline'][['title', 'abstract']].sample(5)
-    irrelevant_sample = unlabeled_data[unlabeled_data['category'] == 'Irrelevant'][['title', 'abstract']].sample(5)
-
-    print("Relevant Articles Sample:\n", relevant_sample)
-    print("\nBorderline Articles Sample:\n", borderline_sample)
-    print("\nIrrelevant Articles Sample:\n", irrelevant_sample)
-
 
 def export_categorized_data(categorized_data, config):
     """
@@ -330,8 +380,10 @@ def export_categorized_data(categorized_data, config):
     # Sort the DataFrame by final_score in ascending order
     export_df = export_df.sort_values('final_score', ascending=True)
     
-    # Calculate the median final_score for borderline cases
-    borderline_median = export_df[export_df['category'] == 'Borderline']['final_score'].median()
+    # Borderline articles: follow the classifiers (K if they rate Relevant at least as likely
+    # as Irrelevant). This used to split Borderline at its median score, which pre-filled K for
+    # half of them no matter how many were actually relevant.
+    borderline_keep = categorized_data['prob_relevant'] >= categorized_data['prob_irrelevant']
     
     # Process search query if enabled in config
     if use_search_query:
@@ -353,7 +405,7 @@ def export_categorized_data(categorized_data, config):
         elif row['category'] == 'Relevant':
             return 'K'
         else:  # Borderline
-            return 'D' if row['final_score'] < borderline_median else 'K'
+            return 'K' if borderline_keep[row.name] else 'D'
     
     export_df['user_judgment'] = export_df.apply(assign_judgment, axis=1)
     
@@ -369,8 +421,10 @@ def export_categorized_data(categorized_data, config):
     print(f"User judgments prepopulated:")
     print("- 'D' for Irrelevant")
     print("- 'K' for Relevant")
-    print("- 'D' for Borderline cases with final_score below the median")
-    print("- 'K' for Borderline cases with final_score above or equal to the median")
+    print("- 'K' for Borderline cases the classifiers rate at least as likely Relevant as Irrelevant, 'D' otherwise")
+    n_border = (export_df['category'] == 'Borderline').sum()
+    n_border_k = ((export_df['category'] == 'Borderline') & (export_df['user_judgment'] == 'K')).sum()
+    print(f"  ({n_border_k} of {n_border} Borderline articles pre-filled K)")
     if use_search_query:
         print(f"- 'K' for Irrelevant cases that satisfy the full search query ({query_overrides} articles)")
 
@@ -397,7 +451,7 @@ def get_user_defined_clusters(config):
             return []
 
     try:
-        df = pd.read_csv(file_path)
+        df = read_csv_utf8(file_path)
 
         relevant_clusters = []
         irrelevant_clusters = []
@@ -405,7 +459,7 @@ def get_user_defined_clusters(config):
 
         for _, row in df.iterrows():
             cluster_id = row['cluster_id']
-            judgment = row['user_judgment'].upper()
+            judgment = str(row['user_judgment']).strip().upper()
             
             cluster_names = process_cluster_id(cluster_id)
             
@@ -523,16 +577,14 @@ data = label_articles(data, relevant_clusters, irrelevant_clusters, borderline_c
 
 normalized_coherences = normalize_values(dict(sorted_all_coherences))
 
-features, labels, known_mask = prepare_features(data, doc_term_mat_xfm, group_centroids, normalized_coherences, relevant_clusters)
+features, labels, known_mask = prepare_features(data, doc_term_mat_xfm, relevant_clusters)
 
-all_predictions, f1_scores = train_multiple_classifiers(features, labels, known_mask, random_state_clf)
+all_predictions, f1_scores = train_multiple_classifiers(features, labels, known_mask, data['cluster'].astype(str).values, random_state_clf)
 
-prediction_df = combine_predictions(all_predictions, features, group_centroids, normalized_coherences, doc_term_mat_xfm, irrelevant_clusters, f1_scores)
+prediction_df = combine_predictions(all_predictions, group_centroids, normalized_coherences, doc_term_mat_xfm, irrelevant_clusters, f1_scores)
 
 categorized_data = categorize_articles(prediction_df, random_state_clf)
 
 combined_df = combine_data_and_predictions(data, categorized_data)
 
 export_categorized_data(combined_df, config)
-
-#sample_articles(categorized_data)

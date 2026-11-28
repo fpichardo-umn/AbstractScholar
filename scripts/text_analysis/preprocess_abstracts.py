@@ -8,7 +8,8 @@ This script is designed to preprocess a collection of scientific article abstrac
 Configuration parameters (defined in the user configuration file):
 - ngram_range: Tuple specifying the minimum and maximum n-gram size to include in the analysis (default: (1, 4)).
 - max_doc_freq: Float specifying the maximum document frequency for a term to be included in the analysis (default: 0.5).
-- max_svd_components: Integer specifying the maximum number of components (topics) to extract from the data (default: 250).
+- max_svd_components: Upper limit on the number of LSA components (topics). Components explaining
+  at least 0.1% of the variance are kept, up to this limit (default: 500).
 - custom_stopwords: List of words/terms to ignore during the analysis (default includes 'al' and 'et').
 - preprocess_pickle: Path to save the preprocessed data (default: './data/text_analysis/preprocessed_abstracts.pickle').
 
@@ -219,59 +220,54 @@ def tfidf_vectorize(lemmatized_vector, max_doc_freq, stop_words, ngram_range):
     return vectorizer_tfidf, doc_term_mat, terms
 
 
-def make_svd(doc_term_mat, n_components, remove_0=False):
+def perform_svd(doc_term_mat, max_svd_components, plot_svd=True, min_variance=0.001, random_state=42):
     """
-    Perform truncated SVD on a document-term matrix.
-
-    Parameters:
-    - doc_term_mat: The document-term matrix to perform SVD on.
-    - n_components: The number of components to keep.
-    - remove_0: A boolean indicating whether to remove the first component.
-
-    Returns:
-    - latent_sa: The fitted TruncatedSVD object.
-    - doc_term_mat_latent_sa: The transformed document-term matrix after SVD.
-    """
-    latent_sa = TruncatedSVD(n_components, algorithm='arpack', random_state=42)
-    latent_sa = latent_sa.fit(doc_term_mat)
-    if remove_0:
-        latent_sa.components_[0] = 0
-    doc_term_mat_latent_sa = latent_sa.transform(doc_term_mat)
-    doc_term_mat_latent_sa = Normalizer(copy=False).fit_transform(doc_term_mat_latent_sa)
-
-    return latent_sa, doc_term_mat_latent_sa
-
-
-def perform_svd(doc_term_mat, max_svd_components, plot_svd=True):
-    """
-    Perform Singular Value Decomposition (SVD) on the given document-term matrix
-    and select the optimal number of components based on the explained variance ratio.
+    LSA: truncated SVD of the document-term matrix, keeping the components that explain
+    at least `min_variance` (0.1%) of the variance, up to `max_svd_components`.
+    Rows of the result are scaled to unit length.
+    
+    One SVD fit. (This used to fit every possible component with ARPACK, pick the count,
+    then fit a second SVD with that count. The first k components of an SVD don't depend
+    on how many more are computed, so the second fit is unnecessary: we keep the first k.)
     
     Parameters:
-        doc_term_mat (numpy.ndarray): The document-term matrix to perform SVD on.
-        max_svd_components (int): The maximum number of SVD components to consider.
-        plot_svd (bool, optional): Whether to plot the explained variance ratio. Defaults to True.
+        doc_term_mat (scipy.sparse matrix): The document-term matrix.
+        max_svd_components (int): Upper limit on the number of components.
+        plot_svd (bool, optional): Plot the explained variance ratio. Defaults to True.
+        min_variance (float, optional): Smallest explained-variance ratio a component needs to be kept.
+        random_state (int, optional): Seed for the randomized solver.
     
     Returns:
-        tuple: A tuple containing the latent semantic analysis (LSA) and the transformed document-term matrix.
+        tuple: (fitted TruncatedSVD with only the kept components, transformed document-term matrix)
     """
-    
-    # Compute original SVD
-    latent_sa, doc_term_mat_xfm = make_svd(doc_term_mat, min(doc_term_mat.shape) - 1)
+    n_fit = min(max_svd_components, min(doc_term_mat.shape) - 1)
+    latent_sa = TruncatedSVD(n_fit, algorithm='randomized', n_iter=7, random_state=random_state)
+    latent_sa.fit(doc_term_mat)
     
     if plot_svd:
-        plt.plot(latent_sa.explained_variance_ratio_[:max_svd_components])
+        plt.plot(latent_sa.explained_variance_ratio_)
+        plt.axhline(min_variance, color='r', linestyle='--')
+        plt.xlabel('Component')
+        plt.ylabel('Explained variance ratio')
+        plt.show()
     
-    # The threshold is set to 0.001, meaning that components with an explained variance ratio below 0.001 will be discarded
-    # This helps to select the most important components that capture the majority of the information in the data
-    components_above_threshold = np.where(latent_sa.explained_variance_ratio_ >= 0.001)[0]
+    # Keep components up to the last one explaining >= 0.1% of the variance
+    above = np.where(latent_sa.explained_variance_ratio_ >= min_variance)[0]
+    n_keep = above[-1] + 1 if above.size > 0 else n_fit
+    if n_keep == n_fit and n_fit == max_svd_components:
+        print(f"Note: all {n_fit} components explain >= {min_variance:.1%} of the variance, so the "
+              "max_svd_components limit decided the count. Raise it in user_config.txt to keep more.")
+    print(f"Number of LSA components kept: {n_keep}")
     
-    # Check if any components meet the criterion else consider all components
-    opt_component_cnt = components_above_threshold[-1] + 1 if components_above_threshold.size > 0 else len(latent_sa.explained_variance_ratio_)
-    print(f"Optimal number of components: {opt_component_cnt}")
+    # Drop the components beyond n_keep
+    latent_sa.components_ = latent_sa.components_[:n_keep]
+    latent_sa.explained_variance_ = latent_sa.explained_variance_[:n_keep]
+    latent_sa.explained_variance_ratio_ = latent_sa.explained_variance_ratio_[:n_keep]
+    latent_sa.singular_values_ = latent_sa.singular_values_[:n_keep]
+    latent_sa.n_components = n_keep
     
-    # Perform SVD with the optimal number of components
-    latent_sa, doc_term_mat_xfm = make_svd(doc_term_mat, opt_component_cnt)
+    doc_term_mat_xfm = latent_sa.transform(doc_term_mat)
+    doc_term_mat_xfm = Normalizer(copy=False).fit_transform(doc_term_mat_xfm)
     
     return latent_sa, doc_term_mat_xfm
 
@@ -288,9 +284,10 @@ data = load_data(config)
 # Get the configuration parameters
 ngram_range = tuple(map(int, config.get('ngram_range', '1, 4').split(',')))
 max_doc_freq = float(config.get('max_doc_freq', 0.5))
-max_svd_components = int(config.get('max_svd_components', 250))
-custom_stopwords = config.get('custom_stopwords', 'al, et, contents'.split(',')) #['al', 'et', 'contents', 'pubmed', 'pnas', 'published', 'article', 'present', 'abstract', 'sp', 'american', 'psychological', 'association', 'associatio', 'ei', 'pg', 'user', 'ie', 'apa', 'rights', 'reserved', 'copyright', 'c', 'l', 'j']
-relevant_languages = [language.lower() for language in config.get('languages', 'english').split(',')]
+max_svd_components = int(config.get('max_svd_components', 500))
+custom_stopwords = config.get('custom_stopwords', 'al, et, contents')
+# config_list strips spaces: 'english, spanish' used to give ' spanish', so Spanish stopwords never loaded
+relevant_languages = config_list(config, 'languages', 'english')
 preprocess_pickle_filename = normalize_path(config.get('preprocess_pickle', './data/text_analysis/large_files/preprocessed_abstracts.pickle'))
 
 # Preprocess the data by cleaning and transforming the abstracts
@@ -304,15 +301,6 @@ vectorizer_tfidf, doc_term_mat, terms = tfidf_vectorize(lemmatized_vector, max_d
 
 # Perform Singular Value Decomposition (SVD) on the document-term matrix
 latent_sa, doc_term_mat_xfm = perform_svd(doc_term_mat, max_svd_components)
-
-###
-#   Check and clean terms
-##
-# Get the top terms associated with each concept in the SVD
-top_terms_per_concept = []
-for ii in range(latent_sa.components_.shape[0]):
-    top_terms_per_concept.extend(get_terms_for_concept(terms, latent_sa.components_, ii)[:10])
-top_terms_per_concept = list(set(top_terms_per_concept))
 
 # Serialize the preprocessed data
 save_to_pickle([latent_sa, doc_term_mat_xfm, terms], preprocess_pickle_filename)

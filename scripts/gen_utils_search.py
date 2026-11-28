@@ -27,12 +27,19 @@ from bs4 import BeautifulSoup
 from urllib.parse import quote_plus, quote
 from fuzzywuzzy import fuzz # requires python-Levenshtein
 
+# load_user_config, config_bool, config_list, read_csv_utf8, replace_nulls,
+# count_content_words, ApiCache
+from scripts.gen_utils_common import *
 
-def replace_nulls(df, columns):
-    """Replace null values with empty strings in specified columns"""
-    for col in columns:
-        df[col] = df[col].fillna('')
-    return df
+
+# Section headers stripped from abstracts ('Background:', 'Methods.', ...). Compiled once.
+HEADER_PATTERNS = [re.compile(pat) for pat in [
+    'background[:.]', 'background.[:.]', 'background and aims[:.]', 'background/aims[:.]',
+    'background and purpose[:.]', 'background and objectives[:.]', 'background & objectives[:.]',
+    'summary[:.]', 'introduction[:.]', 'methods[:.]', 'results[:.]', 'conclusions[:.]',
+    'objective[:.]', 'objectives[:.]', 'discussion[:.]', 'aims[:.]', 'aims/hypothesis',
+    'rationale[:.]', 'importance[:.]', r'\[abstract from author\]'
+]]
 
 
 def extract_or_return(data):
@@ -41,46 +48,6 @@ def extract_or_return(data):
         return data[0]
     else:
         return data
-
-
-def load_user_config(config_file='user_config.txt'):
-    """
-    Read 'key: value' lines. Blank lines and lines starting with '#' are skipped.
-    Only the first ':' separates key from value, so values may contain ':' (e.g. C:\\paths).
-    All values are returned as strings; use config_bool() for true/false settings.
-    """
-    config = {}
-    with open(config_file, 'r') as file:
-        for line in file:
-            line = line.strip()
-            if not line or line.startswith('#') or ':' not in line:
-                continue
-            key, value = line.split(':', 1)
-            config[key.strip()] = value.strip()
-    return config
-
-
-def config_bool(config, key, default=False):
-    """
-    Read a true/false setting. Config values are strings, and the string 'False'
-    is truthy in Python, so `if config.get(key)` was always True when the key existed.
-    """
-    value = config.get(key, default)
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in ('true', 't', 'yes', 'y', '1')
-
-
-def read_csv_utf8(path, **kwargs):
-    """
-    Read a CSV as UTF-8 (what pandas writes by default), falling back to latin1 only if
-    the file isn't valid UTF-8. Reading UTF-8 files as latin1 garbled every accented
-    character (e.g. 'é' -> 'Ã©'), and it compounded with each load/save cycle.
-    """
-    try:
-        return pd.read_csv(path, encoding='utf-8', **kwargs)
-    except UnicodeDecodeError:
-        return pd.read_csv(path, encoding='latin1', **kwargs)
 
 
 def update_doi_counts(removal_log_df, preprocessed_df):
@@ -233,8 +200,9 @@ def load_data(config):
     preprocessed_df = replace_nulls(preprocessed_df, preprocessed_df.columns)
     removal_log_df  = replace_nulls(removal_log_df, removal_log_df.columns)
     
-    preprocessed_df[preprocessed_df.select_dtypes(exclude=['object']).columns] = preprocessed_df[preprocessed_df.select_dtypes(exclude=['object']).columns].astype(int).astype(str)
-    removal_log_df[removal_log_df.select_dtypes(exclude=['object']).columns] = removal_log_df[removal_log_df.select_dtypes(exclude=['object']).columns].astype(int).astype(str)
+    for df in (preprocessed_df, removal_log_df):
+        non_text_cols = df.select_dtypes(exclude=['object']).columns
+        df[non_text_cols] = df[non_text_cols].astype(int).astype(str)
     
     preprocessed_df.index = preprocessed_df.index.astype(int).astype(str)
     removal_log_df.index = removal_log_df.index.astype(int).astype(str)
@@ -371,12 +339,9 @@ def remove_standard_text(df, config):
         DataFrame with cleaned 'abstract' column.
     """
     
-    header_list = ['background[:.]', 'background.[:.]', 'background and aims[:.]', 'background/aims[:.]','background and purpose[:.]','background and objectives[:.]','background & objectives[:.]',  'summary[:.]', 'introduction[:.]', 'methods[:.]', 'results[:.]', 'conclusions[:.]', 'objective[:.]', 'objectives[:.]', 'discussion[:.]', 'aims[:.]', 'aims/hypothesis', 'rationale[:.]', 'importance[:.]', r'\[abstract from author\]']
-    header_patterns = [re.compile(pat) for pat in header_list]
-
     # if markdown is used in abstracts, set markdown=True
     markdown = config_bool(config, 'markdown', False)
-    df['abstract'] = df['abstract'].apply(lambda x: clean_abstract(x, header_patterns, markdown=markdown))
+    df['abstract'] = df['abstract'].apply(lambda x: clean_abstract(x, HEADER_PATTERNS, markdown=markdown))
     df.abstract    = df.abstract.str.strip()
     
     # Remove longer standard text, e.g. copyright notices
@@ -402,11 +367,8 @@ def remove_standard_text_entry(entry, config):
         Cleaned up abstract text
     """
     
-    header_list = ['background[:.]', 'background.[:.]', 'background and aims[:.]', 'background/aims[:.]','background and purpose[:.]','background and objectives[:.]','background & objectives[:.]',  'summary[:.]', 'introduction[:.]', 'methods[:.]', 'results[:.]', 'conclusions[:.]', 'objective[:.]', 'objectives[:.]', 'discussion[:.]', 'aims[:.]', 'aims/hypothesis', 'rationale[:.]', 'importance[:.]', r'\[abstract from author\]']
-    header_patterns = [re.compile(pat) for pat in header_list]
-
     # if markdown is used in abstracts, set markdown=True
-    entry = clean_abstract(str(entry), header_patterns, markdown=config_bool(config, 'markdown', False))
+    entry = clean_abstract(str(entry), HEADER_PATTERNS, markdown=config_bool(config, 'markdown', False))
 
     return entry
 
@@ -487,7 +449,7 @@ def match_authors(input_authors, candidate_authors, config):
     return similarity_score > int(config.get('author_match_threshold', 60))
 
 
-def query_crossref(title, logger):
+def query_crossref(title, logger, cache):
     """
     Query Crossref API for metadata using the title
 
@@ -496,6 +458,8 @@ def query_crossref(title, logger):
         The title of the article to search for encoded for the URL.
     logger : Logger
         Logger object for logging API requests and responses.
+    cache : ApiCache
+        Remembers responses so reruns don't repeat requests.
 
     Returns
     -------
@@ -507,19 +471,12 @@ def query_crossref(title, logger):
     
     # Two URL encodings of the title (quote and quote_plus) can return different hits
     for encode in (quote, quote_plus):
-        encoded_title = encode(title)
-        try:
-            response = requests.get(f"https://api.crossref.org/works?query.title={encoded_title}&rows=5", timeout=30)
-        except requests.RequestException as e:
-            logger.info(f"CrossRef API request error for title: {title} ({e})")
-            continue
-        
-        # Keep results on SUCCESS. (This check was inverted (!= 200), so results were only
-        # kept for failed requests and automatic DOI recovery never found anything.)
-        if response.status_code == 200:
-            results.append(response.json().get('message', {}).get('items', []))
-        else:
-            logger.info(f"CrossRef API request failed ({response.status_code}) for title: {title}")
+        url = f"https://api.crossref.org/works?query.title={encode(title)}&rows=5"
+        status, data = cache.get_json(url, logger)
+        if status == 200 and data is not None:
+            results.append(data.get('message', {}).get('items', []))
+        elif status is not None:
+            logger.info(f"CrossRef API request failed ({status}) for title: {title}")
     
     if not results:
         return None # Return None if there's an error with the API request
@@ -578,7 +535,7 @@ def extract_confirm_doi_crossref(title, year, authors, results, logger, config):
     return None  # Return None if no match is found
 
 
-def search_for_article_crossref(title, year, authors, logger, config):
+def search_for_article_crossref(title, year, authors, logger, config, cache):
     """
     Search CrossRef API for an article by title, year, and authors.
 
@@ -594,6 +551,8 @@ def search_for_article_crossref(title, year, authors, logger, config):
         Logger object for logging API requests and responses.
     config : dict
         User configuration information.
+    cache : ApiCache
+        API response cache.
 
     Returns
     -------
@@ -602,7 +561,7 @@ def search_for_article_crossref(title, year, authors, logger, config):
     """
     
     # Query CrossRef API for articles by title    
-    works = query_crossref(title, logger)
+    works = query_crossref(title, logger, cache)
     
     if not works:
         return None # Return None if there's an error with the API request
@@ -645,11 +604,14 @@ def retrieve_missing_dois(preprocessed_df, config):
     # (previously 'update_flag' was missing here, so appended rows were shifted one column)
     cols_to_save = ['title', 'update_flag', 'authors', 'journal', 'year', 'abstract', 'doi', 'hollow_flag']
     
+    # Rerunning this step reuses earlier Crossref responses instead of re-requesting them
+    cache = ApiCache(config.get('api_cache_dir', './data/api_cache'))
+    
     # Filter DataFrame to include only articles flagged as 'auto' for DOI recovery
     auto_recovery_df = preprocessed_df[preprocessed_df['doi_recovery_flag'] == 'auto']
     
     # Help track progress
-    total_entries = len(preprocessed_df[preprocessed_df['doi_recovery_flag'] == 'auto'])
+    total_entries = len(auto_recovery_df)
     doi_found_count = 0
     manual_count = 0
     
@@ -664,7 +626,7 @@ def retrieve_missing_dois(preprocessed_df, config):
             year = int(float(row['year']))
         except (TypeError, ValueError):
             year = None
-        doi = search_for_article_crossref(row['title'], year, row['authors'], logger, config)
+        doi = search_for_article_crossref(row['title'], year, row['authors'], logger, config, cache)
         
         review_row = preprocessed_df.loc[index].reindex(cols_to_save).fillna('')
         if doi:

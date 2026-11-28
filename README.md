@@ -122,6 +122,7 @@ AbstractScholar/
 ├── data/
 │   └── search_results.csv   # Your Zotero export goes here
 ├── scripts/
+│   ├── gen_utils_common.py  # Helpers used by both phases (config, CSV reading, API cache)
 │   ├── gen_utils_search.py  # Shared helpers for search processing
 │   ├── gen_utils_text.py    # Shared helpers for text analysis
 │   ├── search_processing/   # Phase 1 scripts
@@ -164,17 +165,22 @@ Edit `user_config.txt` (plain text, `key: value` per line) to configure key aspe
 **Text Analysis**
 - N-gram range for text processing
 - Document frequency limits
-- SVD component settings
+- `max_svd_components` (default 500): upper limit on LSA components. Components explaining at least 0.1% of the variance are kept, up to this limit; the script says so if the limit was what decided the count.
 - Clustering parameters
-  - Minimum cluster size
-  - Similarity metrics
-  - Number of iterations
+  - `num_groupings_small` / `num_groupings_large`: ensemble rounds for fewer / at least 500 articles
+  - `k_n_init` (default 10): k-means restarts per ensemble run
+  - `group_iterations`, `kmeans_init`, `kmeans_sim`: choice of the base number of clusters
 
 **Optional Features**
-- Search query integration (`use_search_query`, reads `search_query.txt`)
-- Pipeline reset options
+- Search query integration (`use_search_query`, reads `search_query.txt`): articles the classifier scores as Irrelevant, but whose title/journal/abstract/keywords satisfy the full boolean query (every AND-block matched by at least one OR-term, `*` wildcards supported), are pre-filled K instead of D
+- Pipeline reset options (`reset_for_pipeline`)
 - Markdown processing
+- `random_seed` (default 42): seeds the clustering so rerunning on the same data gives the same clusters, which keeps a finished cluster review valid
+- `hollow_review_csv`: where the hollow-entry review sheet is written
+- `api_cache_dir` (default `./data/api_cache`): successful Crossref/PubMed/OpenCitations responses are saved here, so rerunning `initialize_preproc.py` or `data_retrieval.py` (or recovering from a crash) doesn't repeat the requests. Delete the folder to force fresh lookups.
 - Snowball search settings (`snowball_known_dois_file`, `citation_ret_output`)
+
+True/false settings (`overwrite`, `markdown`, `use_search_query`, `reset_for_pipeline`) accept `True`/`False`, `yes`/`no`, or `1`/`0`. Lines starting with `#` are comments.
 
 A template configuration file is provided in `examples/user_config.txt` with recommended default values. Most users will only need to modify file paths and language settings.
 
@@ -183,7 +189,8 @@ A template configuration file is provided in `examples/user_config.txt` with rec
 Run in this order:
 
 1. `initialize_preproc.py`
-   - Review missing DOIs in `doi_manual_review.csv`, marking entries as Update (U: DOI found), Remove (R: invalid entry), or Grey (G: grey literature)
+   - Looks up missing DOIs on Crossref (this makes the step slow on large sets). Articles it matched are listed in `doi_manual_review.csv` pre-filled `U` with the DOI shown; confirm them, or clear the DOI cell if the match is wrong. Articles it could not match have a blank flag.
+   - Review `doi_manual_review.csv`, marking entries as Update (U: DOI found), Remove (R: invalid entry), or Grey (G: grey literature)
 2. `data_retrieval.py`
    - Review `manual_data_retrieval.csv` and fill in missing information for incomplete entries
 3. `duplicate_review.py`
@@ -191,7 +198,9 @@ Run in this order:
 4. `duplicate_resolution.py`
    - Applies your duplicate decisions
 5. `final_qc_preproc.py`
-   - Quality control checks; review any flagged entries in `preprocessed_data.csv`
+   - Applies any year/DOI decisions from the duplicate-resolution sheet (the `Decision` column: R remove, A add)
+   - Entries flagged as hollow (very little abstract content, and none recovered since) are **not removed on the first run**. They are written to `hollow_review.csv` pre-filled `R`. Change any you want to keep to `K`, then run `final_qc_preproc.py` again to apply it. Every row must be R or K, otherwise nothing is removed. The sheet is then renamed `hollow_review_applied.csv`.
+   - Removes grey literature, then flags remaining quality issues (short abstract, year out of range, language, missing DOI) in the `needs_review` column of `preprocessed_data.csv`
 
 ### Phase 2: Text Analysis (`scripts/text_analysis/`)
 
@@ -200,13 +209,16 @@ Run in this order:
 1. `preprocess_abstracts.py`
    - TF-IDF + LSA text preprocessing
 2. `cluster_graph.py`
-   - Topic clustering
+   - Topic clustering. Prints how many of the ensemble's clustering runs were informative; runs where nearly everything is noise or in one cluster are skipped.
 3. `define_clusters.py`
-   - Review `text_review_clusters.csv`, marking clusters as Relevant (R), Irrelevant (I), or Borderline (B)
+   - Review `text_review_clusters.csv`, marking clusters as Relevant (R), Irrelevant (I), or Borderline (B). Each row shows the cluster's size, top terms, an exemplar title, up to 5 more sample titles, and a coherence score (merged clusters are scored on the same scale as the others).
 4. `train_article_group.py`
    - Trains the relevance classifier; review `categorized_articles.csv`, marking articles Keep (K) or Drop (D)
+   - Pre-filled judgments: Relevant -> K, Irrelevant -> D, Borderline -> K if the classifiers rate Relevant at least as likely as Irrelevant, otherwise D (the script prints how many Borderline articles got K)
+   - The printed accuracy/F1 come from cross-validation that holds out whole clusters, i.e. how well the classifiers do on clusters they weren't trained on. That is the situation for the articles you didn't label, so treat these numbers as a guide to how much to trust the pre-filled K/D.
 5. `process_user_categorizations.py`
    - Applies your final decisions and writes a new versioned `preprocessed_data_vN.csv`
+   - Every row in `categorized_articles.csv` must be marked K or D (lowercase is accepted). If any are blank or mistyped, the script lists them and stops without writing anything.
 
 ### Extra: Snowball Search (`scripts/extras/snowball/`)
 
@@ -220,7 +232,19 @@ This extra is less polished than the main pipeline; expect to adjust paths in `u
 
 ## Examples
 
-The `examples/` folder contains a sample `user_config.txt` and `search_query.txt`. If sample data has been generated, it also holds `search_results_sample.csv` (a small subset of the input format) and `review_sheets/`, showing what each review CSV looks like once filled in.
+The `examples/` folder contains:
+
+- `user_config.txt` and `search_query.txt`: a template configuration and the search query used for the Iowa Gambling Task review
+- `search_results_sample.csv`: 400 rows in the Zotero export format, for trying the pipeline end to end
+- `review_sheets/`: pared-down examples of each review file with decisions filled in
+  - `01_doi_manual_review.csv`: DOI review (U / G / R)
+  - `02_manual_data_retrieval.csv`: missing-metadata review
+  - `03_duplicates_review.csv`: whole duplicate groups with R / K / M decisions and a `flag_note`
+  - `04_text_review_clusters.csv`: cluster review (R / I / B)
+  - `05_categorized_articles.csv`: final K / D review, with the classifier's `final_score` and `category`
+  - `06_hollow_review.csv`: hollow-entry review as first written (pre-filled R)
+
+The sheets `01`–`05` come from an earlier run of the pipeline. A few details differ slightly from what the current scripts write: the column order on `01`/`02`, the extra post-resolution columns on `03`, and on `04` the coherence values (earlier scoring formula) and the missing `Size` and `Sample Titles` columns. The scripts read columns by name, so the order does not matter.
 
 ## Citation
 

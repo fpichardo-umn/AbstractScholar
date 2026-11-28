@@ -76,6 +76,8 @@ def hash_articles(df, config):
 
     Returns:
     - MinHashLSH: LSH object with articles hashed.
+    - dict: each article's MinHash signature (reused for the queries, so each
+            signature is computed once instead of twice)
     """
     
     try:
@@ -86,18 +88,20 @@ def hash_articles(df, config):
     try:
         lsh_num_perm = int(config.get('lsh_num_perm', 200))
     except ValueError:
-        raise ValueError(f"lsh_thresh value in config file is not a float: {config.get('lsh_thresh')}")
+        raise ValueError(f"lsh_num_perm value in config file is not an integer: {config.get('lsh_num_perm')}")
     
     lsh = MinHashLSH(threshold=lsh_thresh, num_perm=lsh_num_perm)
+    minhashes = {}
     
     for idx in df.orig_index:
         combined_str = create_combined_string(df.loc[idx])
         m = MinHash(num_perm=lsh_num_perm)
-        for d in combined_str.split():
-            m.update(d.encode('utf8'))
+        for word in combined_str.split():
+            m.update(word.encode('utf8'))
+        minhashes[idx] = m
         lsh.insert(f"doc_{idx}", m)
 
-    return lsh
+    return lsh, minhashes
 
 
 def identify_cohesive_subsets(similarity_matrix, config):
@@ -226,7 +230,13 @@ def calculate_group_similarity(df, groups, config):
 
 def merge_overlapping_groups(groups):
     """
-    Merges overlapping groups to ensure that each document is assigned to a single group.
+    Merges overlapping groups so that each document is in exactly one group.
+    Any two groups that share a document end up in the same group, including chains
+    (A-B and B-C and C-D -> A-B-C-D).
+
+    (The previous version merged each group into the FIRST existing group it overlapped,
+    so a group overlapping two existing groups didn't join them and a document could end
+    up in two groups. This uses networkx connected components, which also scales better.)
 
     Parameters:
     - groups (list of lists): Initial list of document groups with potential overlaps.
@@ -234,25 +244,30 @@ def merge_overlapping_groups(groups):
     Returns:
     - list of lists: Merged list of document groups without overlaps.
     """
-    merged_groups = []
+    import networkx as nx
+    
+    graph = nx.Graph()
     for group in groups:
-        # Find an existing group that overlaps with the current group
-        overlapping_group = next((merged_group for merged_group in merged_groups if set(merged_group) & set(group)), None)
-        if overlapping_group:
-            # Merge the current group with the overlapping group
-            overlapping_group.extend(doc for doc in group if doc not in overlapping_group)
-        else:
-            # Add the current group as a new group if no overlap was found
-            merged_groups.append(group)
-    return merged_groups
+        graph.add_nodes_from(group)
+        graph.add_edges_from(zip(group[:-1], group[1:]))  # a chain is enough to connect the group
+    
+    # Keep a stable order (by first appearance) so group ids don't shuffle between runs
+    first_seen = {}
+    for group in groups:
+        for doc in group:
+            first_seen.setdefault(doc, len(first_seen))
+    
+    merged_groups = [sorted(component, key=first_seen.get) for component in nx.connected_components(graph)]
+    return sorted(merged_groups, key=lambda g: first_seen[g[0]])
 
 
-def group_similar_articles(lsh, df, config):
+def group_similar_articles(lsh, minhashes, df, config):
     """
     Groups similar articles and calculates similarity scores.
 
     Parameters:
     - lsh (MinHashLSH): LSH object with hashed articles.
+    - minhashes (dict): each article's MinHash (from hash_articles)
     - df (pd.DataFrame): DataFrame containing articles.
     - config (dict): Configuration settings.
 
@@ -260,19 +275,9 @@ def group_similar_articles(lsh, df, config):
     - pd.DataFrame: DataFrame with groups and similarity scores.
     """
     
-    
-    try:
-        lsh_num_perm = int(config.get('lsh_num_perm', 200))
-    except ValueError:
-        raise ValueError(f"lsh_thresh value in config file is not a float: {config.get('lsh_thresh')}")
-    
     groups = []
     for idx in df.orig_index:
-        combined_str = create_combined_string(df.loc[idx])
-        m = MinHash(num_perm=lsh_num_perm)
-        for d in combined_str.split():
-            m.update(d.encode('utf8'))
-        result = lsh.query(m)
+        result = lsh.query(minhashes[idx])
         if result:
             groups.append(result)
     
@@ -358,10 +363,10 @@ combined_df.index.name = 'index'
 combined_df.sort_index(inplace = True)
 
 # Hash articles using LSH
-lsh = hash_articles(combined_df, config)
+lsh, minhashes = hash_articles(combined_df, config)
 
 # Group similar articles and calculate similarity scores
-dup_groups_df, map_art_to_group_idx = group_similar_articles(lsh, combined_df, config)
+dup_groups_df, map_art_to_group_idx = group_similar_articles(lsh, minhashes, combined_df, config)
 
 # Export flagged entries for manual review
 export_for_review(dup_groups_df, map_art_to_group_idx, combined_df, config)

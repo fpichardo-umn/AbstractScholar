@@ -16,8 +16,8 @@ The process is as follows:
 
 Clustering process:
 The script uses a combination of k-means clustering and Latent Semantic Analysis (LSA) to group articles. 
-It calculates coherence scores for clusters based on silhouette scores, explained sum of squares (ESS), 
-and graph clustering coefficients. High-scoring clusters are preserved, while lower-scoring clusters 
+It calculates coherence scores for clusters based on size, tightness (how close the articles are to
+their centroid), silhouette scores, and graph clustering coefficients. High-scoring clusters are preserved, while lower-scoring clusters 
 may be merged if they meet certain similarity criteria.
 
 Cluster merging:
@@ -62,10 +62,8 @@ import os.path as op
 from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
 from sklearn.metrics.pairwise import cosine_distances, cosine_similarity
-from sklearn.metrics import silhouette_samples
 from collections import Counter
 from kneed import KneeLocator
-from math import log2, exp, sqrt
 
 # Add the 'scripts' subdirectory to the Python path
 scripts_dir = op.join(os.getcwd(), 'scripts')
@@ -92,7 +90,15 @@ def make_centroids(cluster_names: List[int], cluster_idx: List[np.ndarray], doc_
 def calc_cluster_silhouette_score(cluster_id: int, cluster_idx_map: Dict[int, np.ndarray], 
                                   doc_term_mat_dists: np.ndarray, num_articles: int) -> float:
     """
-    Calculate the silhouette score for a given cluster.
+    Average silhouette of a cluster's articles, treating the cluster vs. everything else
+    as a two-group split:
+        a = mean distance to the other articles in the cluster
+        b = mean distance to the articles outside it
+        silhouette = (b - a) / max(a, b)
+    
+    Same result as sklearn's silhouette_samples on that two-group labelling, but only the
+    cluster's own rows of the distance matrix are used (silhouette_samples recomputed
+    every article's silhouette, for every cluster).
 
     Args:
         cluster_id (int): The ID of the cluster.
@@ -103,33 +109,47 @@ def calc_cluster_silhouette_score(cluster_id: int, cluster_idx_map: Dict[int, np
     Returns:
         float: The average silhouette score for the cluster.
     """
-    cluster_articles_idx = cluster_idx_map[cluster_id]
-    labels = np.zeros(num_articles)
-    labels[cluster_articles_idx] = 1
-    # metric='precomputed': doc_term_mat_dists is already a distance matrix. Without it,
-    # sklearn treated each row of distances as a feature vector and recomputed euclidean distances.
-    return silhouette_samples(doc_term_mat_dists, labels, metric='precomputed')[cluster_articles_idx].mean()
+    members = np.asarray(cluster_idx_map[cluster_id])
+    n_in = len(members)
+    if n_in < 2 or n_in >= num_articles:
+        return 0.0  # silhouette is 0 for a one-article cluster (and undefined if it holds everything)
+    
+    rows = doc_term_mat_dists[members]
+    sum_in = rows[:, members].sum(axis=1)                  # diagonal is 0, so this skips the article itself
+    a = sum_in / (n_in - 1)
+    b = (rows.sum(axis=1) - sum_in) / (num_articles - n_in)
+    denom = np.maximum(a, b)
+    sil = np.divide(b - a, denom, out=np.zeros_like(a), where=denom > 0)
+    return float(sil.mean())
 
-def calc_cluster_ess(cluster_id: int, cluster_idx_map: Dict[int, np.ndarray], 
-                     centroids: Dict[int, np.ndarray], doc_term_mat_xfm: np.ndarray) -> float:
+def calc_cluster_tightness(cluster_id, cluster_idx_map: Dict, doc_term_mat_xfm: np.ndarray) -> float:
     """
-    Calculate the log Explained Sum of Squares (ESS) for the given cluster.
+    How tightly a cluster's articles sit together: the average cosine similarity between
+    pairs of different articles in the cluster (0 = unrelated, 1 = identical articles;
+    negative values are set to 0). Unlike similarity to the centroid, this doesn't make
+    small clusters look tighter just because they're small.
+
+    Computed from the mean vector m of the n unit-length rows: the sum of all pairwise
+    similarities is n^2 * |m|^2, and the n self-similarities (each 1) are removed.
+
+    This replaces a sum of squared distances to the centroid, which grows as a cluster gets
+    looser and larger but was counted as a GOOD thing in the coherence score.
 
     Args:
-        cluster_id (int): The ID of the cluster.
-        cluster_idx_map (Dict[int, np.ndarray]): Mapping of cluster IDs to article indices.
-        centroids (Dict[int, np.ndarray]): Dictionary of cluster centroids.
-        doc_term_mat_xfm (np.ndarray): Document-term matrix.
+        cluster_id: The ID of the cluster.
+        cluster_idx_map (Dict): Mapping of cluster IDs to article indices.
+        doc_term_mat_xfm (np.ndarray): LSA document matrix (unit-length rows).
 
     Returns:
-        float: The log Explained Sum of Squares (ESS) for the cluster.
+        float: Tightness between 0 and 1.
     """
-    cluster_articles_idx = cluster_idx_map[cluster_id]
-    cluster_centroid = centroids[cluster_id]
-    return np.log10(sum(
-        np.sum((doc_term_mat_xfm[article] - cluster_centroid) ** 2)
-        for article in cluster_articles_idx
-    ) + 1)
+    cluster_rows = doc_term_mat_xfm[cluster_idx_map[cluster_id]]
+    n = len(cluster_rows)
+    if n < 2:
+        return 0.0
+    mean_sq = float(np.sum(cluster_rows.mean(axis=0) ** 2))
+    mean_pairwise = (n * n * mean_sq - n) / (n * (n - 1))
+    return max(mean_pairwise, 0.0)
 
 def gaussian_dampen(x: float, mean: float, sigma: float) -> float:
     """
@@ -147,13 +167,16 @@ def gaussian_dampen(x: float, mean: float, sigma: float) -> float:
     return exp((-1/2) * ((x - mean)/sigma)**2)
 
 def calc_cluster_component_scores(cluster_id, cluster_sizes: Dict[int, int], 
-                                  clusters_silhouette: Dict[int, float], clusters_ess: Dict[int, float], 
-                                  num_articles: int, avg_cluster_score: Dict[int, float]) -> List[float]:
+                                  clusters_silhouette: Dict[int, float], clusters_tightness: Dict[int, float], 
+                                  num_articles: int, avg_cluster_score: Dict[int, float],
+                                  num_clusters: int = None) -> List[float]:
     """
     Raw (unnormalized) coherence components for one cluster:
-    [size, ESS, silhouette, graph clustering coefficient].
+    [size, tightness, silhouette, graph clustering coefficient]. Higher is better for each.
+    num_clusters sets the 'typical' cluster size (num_articles / num_clusters); it defaults to
+    the number of clusters in cluster_sizes.
     """
-    num_clusters = len(cluster_sizes)
+    num_clusters = num_clusters or len(cluster_sizes)
     cluster_size = cluster_sizes[cluster_id]
     mean_size = num_articles / num_clusters
     
@@ -161,8 +184,8 @@ def calc_cluster_component_scores(cluster_id, cluster_sizes: Dict[int, int],
     size_ratio = cluster_size / mean_size
     size_score = np.log1p(size_ratio) if size_ratio <= 1 else np.log1p(1 / size_ratio)
     
-    # ESS component
-    ess_score = np.log1p(sqrt(clusters_ess[cluster_id]))
+    # Tightness component (0-1)
+    tightness_score = clusters_tightness[cluster_id]
     
     # Silhouette component
     silhouette_score = np.log1p(max(clusters_silhouette[cluster_id], 0))  # Ensure non-negative
@@ -170,12 +193,13 @@ def calc_cluster_component_scores(cluster_id, cluster_sizes: Dict[int, int],
     # Graph clustering coefficient component
     graph_coeff_score = np.log1p(avg_cluster_score[cluster_id])
     
-    return [size_score, ess_score, silhouette_score, graph_coeff_score]
+    return [size_score, tightness_score, silhouette_score, graph_coeff_score]
 
 
 def calc_coherence_scores(cluster_ids, cluster_sizes: Dict[int, int], 
-                          clusters_silhouette: Dict[int, float], clusters_ess: Dict[int, float], 
-                          num_articles: int, avg_cluster_score: Dict[int, float]) -> Dict:
+                          clusters_silhouette: Dict[int, float], clusters_tightness: Dict[int, float], 
+                          num_articles: int, avg_cluster_score: Dict[int, float],
+                          num_clusters: int = None) -> Dict:
     """
     Coherence score for every cluster in cluster_ids.
 
@@ -186,8 +210,8 @@ def calc_coherence_scores(cluster_ids, cluster_sizes: Dict[int, int],
     """
     cluster_ids = list(cluster_ids)
     raw = np.array([
-        calc_cluster_component_scores(cid, cluster_sizes, clusters_silhouette, clusters_ess,
-                                      num_articles, avg_cluster_score)
+        calc_cluster_component_scores(cid, cluster_sizes, clusters_silhouette, clusters_tightness,
+                                      num_articles, avg_cluster_score, num_clusters)
         for cid in cluster_ids
     ], dtype=float)
     
@@ -353,10 +377,14 @@ def save_clustered_sample(sample_titles, data):
     sample_title = []
     sample_abstract = []
     sample_article_idx = []
+    # title -> first row with that title (built once, instead of scanning every row per title)
+    first_row_of_title = {}
+    for row_idx, title in zip(data.index, data.title):
+        first_row_of_title.setdefault(title, row_idx)
     for key, titles in sample_titles.items():
         sample_group.extend([str(key)] * len(titles))
         sample_title.extend(titles)
-        data_idx = [data.loc[data.title == title].index[0] for title in titles]
+        data_idx = [first_row_of_title[title] for title in titles]
         sample_abstract.extend(data.loc[data_idx].abstract)
         sample_article_idx.extend(data_idx)
 
@@ -395,7 +423,8 @@ def pickle_cluster_data(group_centroids, final_clusters_info, final_cluster_doc_
         ], p)
 
 
-def output_clusters_for_review(config: Dict, final_cluster_names: List, centroids_infreq_top_terms: Dict, cluster_exemplars: Dict, final_coherence_scores : Dict):
+def output_clusters_for_review(config: Dict, final_cluster_names: List, centroids_infreq_top_terms: Dict, cluster_exemplars: Dict, final_coherence_scores : Dict,
+                               final_cluster_titles: Dict, sample_titles: Dict, num_sample_titles: int = 5):
     """
     Output the list of clusters as a CSV file for user review.
     
@@ -405,9 +434,12 @@ def output_clusters_for_review(config: Dict, final_cluster_names: List, centroid
     centroids_infreq_top_terms (Dict): Dictionary of infrequent top terms for each cluster
     cluster_exemplars (Dict): Dictionary of exemplar articles for each cluster
     final_coherence_scores (Dict): Dictionary of coherence scores for each cluster
+    final_cluster_titles (Dict): All titles in each cluster (for the size)
+    sample_titles (Dict): Representative titles for each cluster
+    num_sample_titles (int): How many sample titles to show besides the exemplar
     
     The function creates a CSV file with columns:
-    Cluster ID, Top Terms, Exemplar, Assessment
+    cluster_id, Size, Top Terms, Exemplar, Sample Titles, Coherence, user_judgment
     
     The Assessment column is left blank for the user to fill in with I, R, or B
     (Irrelevant, Relevant, or Borderline).
@@ -416,13 +448,15 @@ def output_clusters_for_review(config: Dict, final_cluster_names: List, centroid
     
     with open(output_file, 'w', newline='', encoding='utf-8') as csvfile:
         writer = csv.writer(csvfile)
-        writer.writerow(['cluster_id', 'Top Terms', 'Exemplar', 'Coherence', 'user_judgment'])
+        writer.writerow(['cluster_id', 'Size', 'Top Terms', 'Exemplar', 'Sample Titles', 'Coherence', 'user_judgment'])
         
         for cluster_id in final_cluster_names:
+            size = len(final_cluster_titles.get(cluster_id, []))
             top_terms = ', '.join(centroids_infreq_top_terms.get(cluster_id, ['N/A']))
             exemplar = cluster_exemplars.get(cluster_id, 'N/A')
+            samples = [t for t in sample_titles.get(cluster_id, []) if t != exemplar][:num_sample_titles]
             coherence = np.round(final_coherence_scores.get(cluster_id, 'N/A'), 2)
-            writer.writerow([cluster_id, top_terms, exemplar, coherence, ''])
+            writer.writerow([cluster_id, size, top_terms, exemplar, ' | '.join(samples), coherence, ''])
     
     print(f"Cluster review file created: {output_file}")
     print("Please open this file and add your assessment (I, R, or B) in the user_judgment column for each cluster.")
@@ -452,15 +486,13 @@ clusters, avg_cluster_score, G_strong = load_from_pickle(clusters_pickle_filenam
 # Data validation
 validate_data(data, required_columns=['title', 'abstract', 'cluster'])
 
-# Prepare cluster data
+# Prepare cluster data (row indices and titles of each cluster, gathered in one pass)
 data.cluster = data.cluster.astype(int)
-get_cluster_idx = lambda x: data.query(f'cluster == {x}').index.values.astype(int)
-get_cluster_titles = lambda x: data.query(f'cluster == {x}').title.values
-
 cluster_names = [cluster for cluster in data.cluster.unique() if cluster != 999]
-cluster_idx_list = [get_cluster_idx(name) for name in cluster_names]
-cluster_idx_map = {name: get_cluster_idx(name) for name in cluster_names}
-cluster_titles = {name: get_cluster_titles(name) for name in cluster_names}
+rows_by_cluster = data.groupby('cluster').indices          # cluster -> array of row positions
+cluster_idx_map = {name: rows_by_cluster[name] for name in cluster_names}
+cluster_idx_list = [cluster_idx_map[name] for name in cluster_names]
+cluster_titles = {name: data.title.values[cluster_idx_map[name]] for name in cluster_names}
 cluster_sizes = {name: len(titles) for name, titles in cluster_titles.items()}
 
 assert all(size > 0 for size in cluster_sizes.values()), "Found clusters with zero size"
@@ -471,20 +503,20 @@ doc_term_mat_dists = cosine_distances(doc_term_mat_xfm)
 doc_term_mat_dists = np.clip(doc_term_mat_dists, 0, None)  # remove tiny negative float error
 np.fill_diagonal(doc_term_mat_dists, 0)                     # 'precomputed' silhouette requires an exact-zero diagonal
 
-# Calculate silhouette scores and ESS
+# Calculate silhouette scores and tightness
 clusters_silhouette = {
     key: calc_cluster_silhouette_score(key, cluster_idx_map, doc_term_mat_dists, data.shape[0])
     for key in cluster_names
 }
 
-clusters_ess = {
-    key: calc_cluster_ess(key, cluster_idx_map, centroids, doc_term_mat_xfm)
+clusters_tightness = {
+    key: calc_cluster_tightness(key, cluster_idx_map, doc_term_mat_xfm)
     for key in cluster_names
 }
 
 # Calculate coherence scores
 clusters_coherence_score = calc_coherence_scores(
-    cluster_names, cluster_sizes, clusters_silhouette, clusters_ess,
+    cluster_names, cluster_sizes, clusters_silhouette, clusters_tightness,
     data.shape[0], avg_cluster_score
 )
 
@@ -495,7 +527,7 @@ clusters_info = {
     cluster_id: {
         "centroids": centroids[cluster_id],
         "titles": cluster_titles[cluster_id],
-        "indices": get_cluster_idx(cluster_id),
+        "indices": cluster_idx_map[cluster_id],
     }
     for cluster_id, _ in sorted_coherence_scores
 }
@@ -526,99 +558,54 @@ else:
     merged_centroids = {}
 
 if merged_centroids:
-    print(f"Merging {len(merged_centroids)} clusters...")
+    print(f"Candidate merges: {len(merged_centroids)}")
     merged_clusters_info = update_cluster_info(clusters_info, merged_centroids)
-
-    # Update cluster information after merging
-    updated_cluster_idx_map = {cluster_id: info['indices'] for cluster_id, info in merged_clusters_info.items()}
-    updated_cluster_doc_term_mat_rows = {
-        cluster_id: doc_term_mat_xfm[info['indices'], :] 
-        for cluster_id, info in merged_clusters_info.items()
-    }
-
-    updated_cluster_sizes_dict = {cluster_id: len(info['titles']) * 2 for cluster_id, info in merged_clusters_info.items()}
-
-    # Recalculate scores for updated clusters
-    updated_clusters_silhouette = {
-        cluster_id: calc_cluster_silhouette_score(
-            cluster_id, updated_cluster_idx_map, doc_term_mat_dists, data.shape[0]
-        )
-        for cluster_id in merged_clusters_info.keys()
-    }
-
-    combined_centroids = {**centroids, **merged_centroids}
-    updated_clusters_ess = {
-        cluster_id: calc_cluster_ess(
-            cluster_id, updated_cluster_idx_map, combined_centroids, doc_term_mat_xfm
-        )
-        for cluster_id in updated_cluster_idx_map.keys()
-    }
-
-    updated_avg_cluster_score = aggregate_avg_cluster_score(merged_clusters_info, avg_cluster_score)
-
-    updated_clusters_coherence_score = calc_coherence_scores(
-        updated_clusters_silhouette.keys(), updated_cluster_sizes_dict, updated_clusters_silhouette,
-        updated_clusters_ess, data.shape[0], updated_avg_cluster_score
-    )
-
-    update_sorted_coherence_scores = sorted(
-        updated_clusters_coherence_score.items(), key=lambda x: x[1], reverse=True
-    )
-
-    # Check if any merged clusters meet the threshold
-    if len(update_sorted_coherence_scores) > 1:
-        new_score_thresh = find_elbow_point(update_sorted_coherence_scores)
-        updated_thresholded_idx = [idx for idx, score in update_sorted_coherence_scores if score > new_score_thresh]
-    else:
-        updated_thresholded_idx = [update_sorted_coherence_scores[0][0]]
-
-    if updated_thresholded_idx:
-        print("Some merged clusters meet coherence threshold. Combining with original high-scoring clusters.")
     
-        # Identify which original clusters were not merged
-        unmerged_clusters = set(thresholded_idx) - set(filtered_sorted_coherence_scores.keys())
-        
-        # Combine unmerged original clusters with thresholded merged clusters
-        final_cluster_ids = list(unmerged_clusters) + updated_thresholded_idx
-        
-        final_centroids = {}
-        final_clusters_info = {}
-        final_cluster_doc_term_mat_rows = {}
-        final_cluster_titles = {}
-        final_coherence_scores = []
-        
-        for cluster_id in final_cluster_ids:
-            if cluster_id in unmerged_clusters:
-                final_centroids[cluster_id] = centroids[cluster_id]
-                final_clusters_info[cluster_id] = clusters_info[cluster_id]
-                final_cluster_doc_term_mat_rows[cluster_id] = doc_term_mat_xfm[clusters_info[cluster_id]["indices"], :]
-                final_cluster_titles[cluster_id] = cluster_titles[cluster_id]
-                final_coherence_scores.append((cluster_id, clusters_coherence_score[cluster_id]))
-            else:
-                final_centroids[cluster_id] = combined_centroids[cluster_id]
-                final_clusters_info[cluster_id] = merged_clusters_info[cluster_id]
-                final_cluster_doc_term_mat_rows[cluster_id] = updated_cluster_doc_term_mat_rows[cluster_id]
-                final_cluster_titles[cluster_id] = merged_clusters_info[cluster_id]["titles"]
-                final_coherence_scores.append((cluster_id, updated_clusters_coherence_score[cluster_id]))
-        
-        final_coherence_scores = sorted(final_coherence_scores, key=lambda x: x[1], reverse=True)
-        final_cluster_names = [item[0] for item in sorted(final_coherence_scores, key=lambda x: x[1], reverse=True)]
-    else:
-        print("No merged clusters meet coherence threshold. Keeping only original high-scoring clusters.")
-        final_centroids = {k: centroids[k] for k in thresholded_idx}
-        final_clusters_info = {k: clusters_info[k] for k in thresholded_idx}
-        final_cluster_doc_term_mat_rows = {k: doc_term_mat_xfm[clusters_info[k]["indices"], :] for k in thresholded_idx}
-        final_cluster_titles = {k: cluster_titles[k] for k in thresholded_idx}
-        final_coherence_scores = [(k, clusters_coherence_score[k]) for k in thresholded_idx]
-        final_cluster_names = [item[0] for item in sorted(final_coherence_scores, key=lambda x: x[1], reverse=True)]
+    # A merged cluster's centroid is the mean of ALL its articles. (It was the average of the
+    # two centroids, which over-weights the smaller cluster.)
+    for info in merged_clusters_info.values():
+        info['centroids'] = doc_term_mat_xfm[info['indices']].mean(axis=0)
+    merged_idx_map = {cid: info['indices'] for cid, info in merged_clusters_info.items()}
+    
+    # Score the original clusters and the merge candidates TOGETHER, so every score is on the
+    # same scale. (Merged clusters used to be scored only against each other, with their sizes
+    # doubled, so their coherence couldn't be compared with the originals' on the review sheet.)
+    num_articles = data.shape[0]
+    all_idx_map = {**cluster_idx_map, **merged_idx_map}
+    all_sizes = {cid: len(idx) for cid, idx in all_idx_map.items()}
+    all_silhouette = {**clusters_silhouette, **{
+        cid: calc_cluster_silhouette_score(cid, merged_idx_map, doc_term_mat_dists, num_articles)
+        for cid in merged_idx_map}}
+    all_tightness = {**clusters_tightness, **{
+        cid: calc_cluster_tightness(cid, merged_idx_map, doc_term_mat_xfm)
+        for cid in merged_idx_map}}
+    all_avg_cluster_score = {**avg_cluster_score, **aggregate_avg_cluster_score(merged_clusters_info, avg_cluster_score)}
+    joint_scores = calc_coherence_scores(all_idx_map.keys(), all_sizes, all_silhouette, all_tightness,
+                                         num_articles, all_avg_cluster_score, num_clusters=len(cluster_names))
+    
+    # Keep a merged cluster if it is at least as coherent as the weakest original cluster that passed
+    bar = min((joint_scores[cid] for cid in thresholded_idx), default=-np.inf)
+    kept_merged = [cid for cid in merged_idx_map if joint_scores[cid] >= bar]
+    print(f"{len(kept_merged)} of {len(merged_idx_map)} merged clusters are at least as coherent "
+          "as the weakest original cluster that passed; keeping those.")
+    
+    final_cluster_ids = list(thresholded_idx) + kept_merged
+    final_score_source = joint_scores
 else:
     print("No clusters were merged. Keeping only original high-scoring clusters.")
-    final_centroids = {k: centroids[k] for k in thresholded_idx}
-    final_clusters_info = {k: clusters_info[k] for k in thresholded_idx}
-    final_cluster_doc_term_mat_rows = {k: doc_term_mat_xfm[clusters_info[k]["indices"], :] for k in thresholded_idx}
-    final_cluster_titles = {k: cluster_titles[k] for k in thresholded_idx}
-    final_coherence_scores = [(k, clusters_coherence_score[k]) for k in thresholded_idx]
-    final_cluster_names = [item[0] for item in sorted(final_coherence_scores, key=lambda x: x[1], reverse=True)]
+    merged_clusters_info = {}
+    final_cluster_ids = list(thresholded_idx)
+    final_score_source = clusters_coherence_score
+
+# Gather everything for the final clusters (originals and kept merges alike)
+all_clusters_info = {**clusters_info, **merged_clusters_info}
+final_centroids = {cid: all_clusters_info[cid]['centroids'] for cid in final_cluster_ids}
+final_clusters_info = {cid: all_clusters_info[cid] for cid in final_cluster_ids}
+final_cluster_doc_term_mat_rows = {cid: doc_term_mat_xfm[all_clusters_info[cid]['indices'], :] for cid in final_cluster_ids}
+final_cluster_titles = {cid: all_clusters_info[cid]['titles'] for cid in final_cluster_ids}
+final_coherence_scores = sorted(((cid, final_score_source[cid]) for cid in final_cluster_ids),
+                                key=lambda x: x[1], reverse=True)
+final_cluster_names = [cid for cid, _ in final_coherence_scores]
 
 print("Merging process completed.")
 
@@ -631,13 +618,14 @@ for cluster_id in final_centroids.keys():
     centroids_top_terms[cluster_id] = top_terms
     all_infreq_top_centroid_terms.update(top_terms)
 
-max_cnt = sorted(all_infreq_top_centroid_terms.items(), key=lambda x: x[1], reverse=True)[0][1]
+max_cnt = max(all_infreq_top_centroid_terms.values())
 max_freq = max_cnt // 2 if max_cnt > 7 else max_cnt
 
-centroids_infreq_top_terms = {}
-for cluster_id in final_centroids.keys():
-    top_terms = get_cluster_top_terms(cluster_id, final_centroids, latent_sa, terms)[:50]
-    centroids_infreq_top_terms[cluster_id] = [term for term in top_terms if all_infreq_top_centroid_terms[term] < max_freq][:20]
+# Drop terms that are top terms of many clusters (they don't tell clusters apart)
+centroids_infreq_top_terms = {
+    cluster_id: [term for term in top_terms if all_infreq_top_centroid_terms[term] < max_freq][:20]
+    for cluster_id, top_terms in centroids_top_terms.items()
+}
 
 # Check for infrequent terms
 print("Checking for infrequent terms in clusters...")
@@ -667,20 +655,7 @@ get_top_art_idx = lambda x: np.unique(np.concatenate([
 idx_top_arts = {idx: get_top_art_idx(idx).tolist() for idx in group_centroids.keys()}
 sorted_dot_centroids = {key: np.sort(dot.copy()) for key, dot in art_dot_centroid.items()}
 
-# Resample data
-group_idx = list(idx_top_arts.keys())
-while True:
-    group_lens = [len(idx_top_arts[idx]) for idx in group_idx]
-    if 1 not in group_lens:
-        break
-    idx_to_remove = [idx for idx in group_idx if len(idx_top_arts[idx]) == 1]
-    for idx in idx_to_remove:
-        group_idx.remove(idx)
-
-resample_len = 2 * min(group_lens)
-to_resample = [idx for idx, g_len in enumerate(group_lens) if g_len > resample_len]
-
-# Resample data
+# Resample data: drop clusters with a single top article, then trim the large ones
 group_idx = list(idx_top_arts.keys())
 while True:
     group_lens = [len(idx_top_arts[idx]) for idx in group_idx]
@@ -705,13 +680,6 @@ sample_titles = {
     cluster: [final_cluster_titles[cluster][i] for i in resampled_idx[cluster]] 
     for cluster in resampled_idx.keys()
 }
-sample_dtm = {
-    cluster: final_cluster_doc_term_mat_rows[cluster][resampled_idx[cluster], :] 
-    for cluster in resampled_idx.keys()
-}
-
-article_top_concepts = get_article_top_concepts(doc_term_mat_xfm)
-
 # Get exemplars and most relevant articles
 get_exemplar_idx = lambda x: np.where(art_dot_centroid[x] == art_dot_centroid[x].max())
 cluster_exemplars = {
@@ -750,4 +718,5 @@ pickle_cluster_data(group_centroids, final_clusters_info, final_cluster_doc_term
 print("Clustering process completed.")
 
 # After all cluster processing is complete
-output_clusters_for_review(config, final_cluster_names, centroids_infreq_top_terms, cluster_exemplars, dict(final_coherence_scores))
+output_clusters_for_review(config, final_cluster_names, centroids_infreq_top_terms, cluster_exemplars, dict(final_coherence_scores),
+                           final_cluster_titles, sample_titles)

@@ -55,7 +55,7 @@ sys.path.append(scripts_dir)
 from scripts.gen_utils_search import *
 
 
-def query_crossref(doi, logger):
+def query_crossref(doi, logger, cache):
     """
     Query Crossref API for metadata using DOI.
 
@@ -63,6 +63,8 @@ def query_crossref(doi, logger):
     - doi (str): Digital Object Identifier (DOI) of the publication.
     logger : Logger
         Logger object for logging API requests and responses.
+    cache : ApiCache
+        Remembers responses so reruns don't repeat requests.
 
     Returns:
     - dict: Metadata retrieved from Crossref API.
@@ -70,18 +72,16 @@ def query_crossref(doi, logger):
     
     logger.info(f"Querying Crossref for DOI: {doi}")
     
-    crossref_url = f"https://api.crossref.org/works/{doi}"
-    response = requests.get(crossref_url)
-    if response.status_code == 200:
+    status, data = cache.get_json(f"https://api.crossref.org/works/{doi}", logger)
+    if status == 200 and data:
         logger.info("Crossref metadata retrieved successfully.")
-        return response.json()['message']
-    else:
-        logger.error(f"Crossref query failed with status code {response.status_code}.")
-        
+        return data.get('message', {})
+    
+    logger.error(f"Crossref query failed with status code {status}.")
     return {}
 
 
-def query_pubmed(doi, logger):
+def query_pubmed(doi, logger, cache):
     """
     Query PubMed for article metadata using a DOI.
 
@@ -91,6 +91,8 @@ def query_pubmed(doi, logger):
         Digital Object Identifier (DOI) of the publication.
     logger : Logger
         Logger object for logging API requests and responses.
+    cache : ApiCache
+        Remembers responses so reruns don't repeat requests.
 
     Returns
     -------
@@ -105,12 +107,11 @@ def query_pubmed(doi, logger):
     
     # Step 1: Use esearch to find the PMID for the given DOI
     search_url = f"{base_url}/esearch.fcgi?db=pubmed&term={doi}[DOI]&retmode=json"
-    search_response = requests.get(search_url)
-    if search_response.status_code != 200:
-        logger.error(f"PubMed search query failed with status code {search_response.status_code}.")
+    status, search_data = cache.get_json(search_url, logger)
+    if status != 200 or search_data is None:
+        logger.error(f"PubMed search query failed with status code {status}.")
         return {}  # Return empty dict if the search request failed
 
-    search_data = search_response.json()
     pmid_list = search_data.get("esearchresult", {}).get("idlist", [])
     if not pmid_list:
         logger.info("No PMID found for given DOI.")
@@ -120,20 +121,20 @@ def query_pubmed(doi, logger):
 
     # Step 2: Use esummary to retrieve the article metadata using PMID
     fetch_url = f"{base_url}/efetch.fcgi?db=pubmed&id={pmid}&retmode=xml"
-    fetch_response = requests.get(fetch_url)
-    if fetch_response.status_code != 200:
-        logger.error(f"PubMed fetch query failed with status code {fetch_response.status_code}.")
+    status, xml_text = cache.get(fetch_url, logger)
+    if status != 200:
+        logger.error(f"PubMed fetch query failed with status code {status}.")
         return {}
 
     # Parse the XML response
-    soup = BeautifulSoup(fetch_response.content, 'lxml')
+    soup = BeautifulSoup(xml_text, 'lxml')
     
     logger.info("PubMed metadata retrieved successfully.")
 
     return soup
 
 
-def query_occ(doi, logger):
+def query_occ(doi, logger, cache):
     """
     Query OpenCitations API for metadata using DOI.
 
@@ -141,6 +142,8 @@ def query_occ(doi, logger):
     - doi (str): Digital Object Identifier (DOI) of the publication.
     logger : Logger
         Logger object for logging API requests and responses.
+    cache : ApiCache
+        Remembers responses so reruns don't repeat requests.
 
     Returns:
     - dict: Metadata retrieved from OpenCitations API.
@@ -148,13 +151,12 @@ def query_occ(doi, logger):
     
     logger.info(f"Querying OpenCitations for DOI: {doi}")
     
-    occ_url = f"https://opencitations.net/index/coci/api/v1/metadata/{doi}"
-    response = requests.get(occ_url)
-    if response.status_code == 200:
+    status, data = cache.get_json(f"https://opencitations.net/index/coci/api/v1/metadata/{doi}", logger)
+    if status == 200:
         logger.info("OpenCitations metadata retrieved successfully.")
-        return response.json()[0] if response.json() else {}
+        return data[0] if data else {}
     
-    logger.error(f"OpenCitations query failed with status code {response.status_code}.")
+    logger.error(f"OpenCitations query failed with status code {status}.")
     return {}
 
 
@@ -390,7 +392,7 @@ def update_from_occ(entry, metadata, config):
     return entry
 
 
-def update_metadata(entry, config, logger):
+def update_metadata(entry, config, logger, cache):
     """
     Update metadata information for a publication entry.
 
@@ -403,24 +405,26 @@ def update_metadata(entry, config, logger):
     - config (dict): Configuration settings.
     logger : Logger
         Logger object for logging API requests and responses.
+    cache : ApiCache
+        API response cache.
 
     Returns:
     - dict: Updated entry with metadata information.
     """
     
     # Attempt to retrieve metadata from Crossref
-    metadata = query_crossref(entry['doi'], logger)
+    metadata = query_crossref(entry['doi'], logger, cache)
     
     if metadata:
         return update_from_crossref(entry, metadata, config)
     
     # Attempt to retrieve metadata from PubMed if Crossref fails
-    metadata = query_pubmed(entry['doi'], logger) # returns a different data type (soup xml)
+    metadata = query_pubmed(entry['doi'], logger, cache) # returns a different data type (soup xml)
     if metadata:
         return update_from_pubmed(entry, metadata, config)
     
     # Attempt to retrieve metadata from OCC if PubMed fails
-    metadata = query_occ(entry['doi'], logger)
+    metadata = query_occ(entry['doi'], logger, cache)
     
     if metadata:
         return update_from_occ(entry, metadata, config)
@@ -464,6 +468,9 @@ def retrieve_missing_data(df, config):
         logger.addHandler(file_handler)
         logger.addHandler(stream_handler)
     
+    # Rerunning this step reuses earlier API responses instead of re-requesting them
+    cache = ApiCache(config.get('api_cache_dir', './data/api_cache'))
+    
     # Define key columns to check for missing data
     key_cols = ['title', 'abstract', 'authors', 'year']
     
@@ -492,7 +499,7 @@ def retrieve_missing_data(df, config):
     
     # Attempt to update metadata for each entry with missing data
     for index, row in missing_data_df.iterrows():
-        updated_entry = update_metadata(row.to_dict(), config, logger)
+        updated_entry = update_metadata(row.to_dict(), config, logger, cache)
         df.loc[index] = updated_entry
         if any(updated_entry[col] == '' for col in key_cols):
             # Flag for manual review if metadata update fails or is incomplete

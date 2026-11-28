@@ -52,7 +52,7 @@ COLUMNS_TO_KEEP = [
 def load_categorized_data(file_path: str) -> pd.DataFrame:
     """Load the CSV file into a pandas DataFrame and validate the judgments."""
     try:
-        data = pd.read_csv(file_path)
+        data = read_csv_utf8(file_path)  # falls back to latin1 if the sheet was re-saved from Excel
     except FileNotFoundError:
         print(f"Error: File {file_path} not found.")
         sys.exit(1)
@@ -76,7 +76,7 @@ def process_dropped_entries(data: pd.DataFrame, output_file: str):
     n_new = len(dropped)
     
     if op.exists(output_file):
-        orig_dropped = pd.read_csv(output_file)
+        orig_dropped = read_csv_utf8(output_file)
         dropped = pd.concat([orig_dropped, dropped])
         # Rerunning this script shouldn't log the same article twice
         if 'orig_index' in dropped.columns:

@@ -62,7 +62,7 @@ def check_publication_year(df, min_year=1900, max_year=2024):
 
 def check_language(df, config):
     """Check if the article's language is within the allowed list."""
-    allowed_languages = config.get('languages', 'english').split(', ')
+    allowed_languages = config_list(config, 'languages', 'english')
     df['language_check'] = df['language'].apply(lambda x: x.lower() not in allowed_languages if x else False)
 
 
@@ -145,17 +145,12 @@ def current_hollow_mask(df):
     updated, so it is only trusted if the abstract hasn't gained content since then
     (e.g. from metadata retrieval or a merge).
     """
-    from nltk.corpus import stopwords
-    from nltk.tokenize import word_tokenize
-    stop_words = set(stopwords.words('english'))
-    
     flagged = df['hollow_flag'].apply(is_true)
     if 'non_stop_words_density' in df.columns:
         orig_count = pd.to_numeric(df['non_stop_words_density'], errors='coerce').fillna(0)
     else:
         orig_count = pd.Series(0, index=df.index)
-    curr_count = df['abstract'].apply(
-        lambda text: len([w for w in word_tokenize(str(text)) if w.lower() not in stop_words]))
+    curr_count = pd.Series(count_content_words(df['abstract']), index=df.index)
     
     return flagged & (curr_count <= orig_count)
 
