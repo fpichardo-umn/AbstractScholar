@@ -16,6 +16,11 @@ Quality checks include:
 - Checking the language of the article.
 - Flagging articles with missing DOIs.
 
+It also collects each article's reference list from Crossref (references_file), used by the
+citation features in text analysis. This is one request per DOI, and none for articles that
+data_retrieval.py already looked up (same URL, so they come from the API cache). Turn it off
+with 'fetch_references: False'.
+
 Configuration parameters:
 - duplicates_review_csv
 - hollow_flag
@@ -270,6 +275,19 @@ perform_quality_checks(preprocessed_df, config)
 
 # Update data files
 backup_and_save(preprocessed_df, removal_log_df, config, extra_backup_suffix='final_qc')
+
+# Reference lists for the citation features in text analysis
+if config_bool(config, 'fetch_references', True):
+    references_path = config.get('references_file', './data/references.json')
+    cache = ApiCache(config.get('api_cache_dir', './data/api_cache'))
+    dois = [d for d in preprocessed_df['doi'] if normalize_doi(d)]
+    print(f"Collecting reference lists from Crossref for {len(set(dois))} DOIs "
+          "(cached; only DOIs not looked up before need a request)...")
+    refs, failed = fetch_reference_lists(dois, cache)
+    save_references(refs, references_path)
+    n_with = sum(1 for r in refs.values() if r)
+    print(f"Reference lists saved to {references_path}: {n_with} of {len(refs)} articles found in Crossref have "
+          f"references listed. {failed} lookups failed (retried on the next run).")
 
 num_flagged_entries = preprocessed_df.needs_review.sum()
 

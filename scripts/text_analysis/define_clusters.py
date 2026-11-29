@@ -346,7 +346,9 @@ def aggregate_avg_cluster_score(merged_clusters_info: Dict[str, Dict], avg_clust
 
 def get_cluster_top_terms(cluster_id, cluster_centroids, latent_sa, terms, num_terms=20):
     cluster_centroid = cluster_centroids[cluster_id]
-    cluster_term_weights = np.abs(np.dot(cluster_centroid, latent_sa.components_))
+    # Signed weights: the largest POSITIVE ones are the terms the cluster is about. (np.abs() used to
+    # also list terms the cluster is strongly missing.)
+    cluster_term_weights = np.dot(cluster_centroid, latent_sa.components_)
     sorted_terms_idx = np.argsort(cluster_term_weights)[::-1][:num_terms]
     top_terms = [terms[idx] for idx in sorted_terms_idx]
     
@@ -424,7 +426,9 @@ def pickle_cluster_data(group_centroids, final_clusters_info, final_cluster_doc_
 
 
 def output_clusters_for_review(config: Dict, final_cluster_names: List, centroids_infreq_top_terms: Dict, cluster_exemplars: Dict, final_coherence_scores : Dict,
-                               final_cluster_titles: Dict, sample_titles: Dict, num_sample_titles: int = 5):
+                               final_cluster_titles: Dict, sample_titles: Dict, peripheral_titles: Dict = None,
+                               criteria_names: List = None, criteria_coverage: Dict = None,
+                               num_sample_titles: int = 5):
     """
     Output the list of clusters as a CSV file for user review.
     
@@ -435,31 +439,50 @@ def output_clusters_for_review(config: Dict, final_cluster_names: List, centroid
     cluster_exemplars (Dict): Dictionary of exemplar articles for each cluster
     final_coherence_scores (Dict): Dictionary of coherence scores for each cluster
     final_cluster_titles (Dict): All titles in each cluster (for the size)
-    sample_titles (Dict): Representative titles for each cluster
+    sample_titles (Dict): Representative (central) titles for each cluster
+    peripheral_titles (Dict): The least typical titles of each cluster
+    criteria_names (List): Names of the inclusion criteria (AND-blocks of the search query)
+    criteria_coverage (Dict): For each cluster, the share of its articles matching each criterion
     num_sample_titles (int): How many sample titles to show besides the exemplar
     
     The function creates a CSV file with columns:
-    cluster_id, Size, Top Terms, Exemplar, Sample Titles, Coherence, user_judgment
+    cluster_id, Size, Top Terms, Exemplar, Sample Titles, Peripheral Titles, Coherence,
+    one column per criterion (C1 (...), C2 (...), ...), user_judgment, fails
     
-    The Assessment column is left blank for the user to fill in with I, R, or B
-    (Irrelevant, Relevant, or Borderline).
+    user_judgment is left blank for the user to fill in with I, R, or B
+    (Irrelevant, Relevant, or Borderline). fails is optional: the numbers of the criteria an
+    I or B cluster fails (e.g. '3' or '1, 3').
     """
+    criteria_names = criteria_names or []
+    criteria_coverage = criteria_coverage or {}
     output_file = config.get('text_review_clusters_csv', 'data/text_review_clusters.csv')
     
     with open(output_file, 'w', newline='', encoding='utf-8') as csvfile:
         writer = csv.writer(csvfile)
-        writer.writerow(['cluster_id', 'Size', 'Top Terms', 'Exemplar', 'Sample Titles', 'Coherence', 'user_judgment'])
+        writer.writerow(['cluster_id', 'Size', 'Top Terms', 'Exemplar', 'Sample Titles', 'Peripheral Titles',
+                         'Coherence'] + list(criteria_names) + ['user_judgment', 'fails'])
         
         for cluster_id in final_cluster_names:
             size = len(final_cluster_titles.get(cluster_id, []))
             top_terms = ', '.join(centroids_infreq_top_terms.get(cluster_id, ['N/A']))
             exemplar = cluster_exemplars.get(cluster_id, 'N/A')
             samples = [t for t in sample_titles.get(cluster_id, []) if t != exemplar][:num_sample_titles]
+            if not samples:
+                # Very small clusters have no sample: show their articles
+                samples = list(final_cluster_titles.get(cluster_id, []))[:num_sample_titles]
+            peripheral = (peripheral_titles or {}).get(cluster_id, [])
             coherence = np.round(final_coherence_scores.get(cluster_id, 'N/A'), 2)
-            writer.writerow([cluster_id, size, top_terms, exemplar, ' | '.join(samples), coherence, ''])
+            coverage = [f"{share:.0%}" for share in criteria_coverage.get(cluster_id, [])]
+            coverage += [''] * (len(criteria_names) - len(coverage))
+            writer.writerow([cluster_id, size, top_terms, exemplar, ' | '.join(samples),
+                             ' | '.join(peripheral), coherence] + coverage + ['', ''])
     
     print(f"Cluster review file created: {output_file}")
     print("Please open this file and add your assessment (I, R, or B) in the user_judgment column for each cluster.")
+    if criteria_names:
+        print("The C1, C2, ... columns show the share of each cluster's articles that match each part (AND-block) of "
+              "your search query. For I or B clusters, you can list the criteria they fail in the 'fails' column "
+              "(e.g. '3' or '1, 3'); step 04 learns each criterion from these.")
 
 def relative_gap_threshold(sorted_coherence_scores, gap_threshold=0.5):
     scores = [score for _, score in sorted_coherence_scores]
@@ -482,6 +505,9 @@ clusters_pickle_filename = normalize_path(config.get('clusters_pickle', './data/
 # Load preprocessed abstract data
 latent_sa, doc_term_mat_xfm, terms = load_from_pickle(preprocess_pickle_filename)
 clusters, avg_cluster_score, G_strong = load_from_pickle(clusters_pickle_filename)
+if doc_term_mat_xfm.shape[0] != data.shape[0]:
+    raise ValueError(f"The step 01 output has {doc_term_mat_xfm.shape[0]} articles but the clustered data has "
+                     f"{data.shape[0]}. The data changed since step 01 ran: rerun steps 01 and 02.")
 
 # Data validation
 validate_data(data, required_columns=['title', 'abstract', 'cluster'])
@@ -609,6 +635,22 @@ final_cluster_names = [cid for cid, _ in final_coherence_scores]
 
 print("Merging process completed.")
 
+# How much of the corpus the review sheet covers (the rest is predicted by the classifiers in step 04)
+n_total = data.shape[0]
+n_covered = sum(len(final_cluster_titles[cid]) for cid in final_cluster_ids)
+n_solo = int((data.cluster == 999).sum())
+print(f"Review sheet: {len(final_cluster_ids)} clusters covering {n_covered} of {n_total} articles "
+      f"({n_covered / n_total:.0%}). {n_solo} articles are solo and {n_total - n_covered - n_solo} are in "
+      "clusters not shown; those articles get predictions from the classifiers, not from your review.")
+
+# Inclusion criteria (AND-blocks of the search query): share of each cluster's articles matching each
+criteria = load_criteria(config)
+criteria_names = [name for name, _ in criteria]
+criteria_coverage = {}
+if criteria:
+    crit_match = criteria_matches(data, criteria)
+    criteria_coverage = {cid: crit_match[all_clusters_info[cid]['indices']].mean(axis=0) for cid in final_cluster_ids}
+
 # Calculate infrequent top terms
 print("Calculating infrequent top terms for clusters...")
 centroids_top_terms = {}
@@ -676,6 +718,10 @@ for group in to_resample:
         new_idx.extend(np.where(art_dot_centroid[group] == val)[0].tolist())
     resampled_idx[group] = list(set(new_idx))
 
+# Most central articles first (they used to come out in file order)
+for cluster in resampled_idx:
+    resampled_idx[cluster] = sorted(resampled_idx[cluster], key=lambda i: -art_dot_centroid[cluster][i])
+
 sample_titles = {
     cluster: [final_cluster_titles[cluster][i] for i in resampled_idx[cluster]] 
     for cluster in resampled_idx.keys()
@@ -687,16 +733,18 @@ cluster_exemplars = {
     for cluster in group_idx
 }
 
-avg_centroid = doc_term_mat_xfm.mean(axis=0)
-centroids_to_avg = {
-    cluster_id: np.dot(final_centroids[cluster_id], avg_centroid) 
-    for cluster_id in group_centroids.keys()
-}
+# Least typical members (farthest from the centroid). The review sheet shows these too, so an
+# impure cluster doesn't look clean just because its most central articles are.
+peripheral_titles = {}
+for cluster in final_cluster_ids:
+    n_members = len(final_cluster_titles[cluster])
+    farthest = np.argsort(art_dot_centroid[cluster])[:min(2, n_members // 4)]
+    peripheral_titles[cluster] = [final_cluster_titles[cluster][i] for i in farthest]
 
-cmp_cluster_to_avg = lambda centroid: np.dot(
-    final_cluster_doc_term_mat_rows[centroid], centroids_to_avg[centroid]
-)
-cluster_cmp_avg = {centroid: cmp_cluster_to_avg(centroid) for centroid in centroids_to_avg.keys()}
+avg_centroid = doc_term_mat_xfm.mean(axis=0)
+# Each article's similarity to the corpus-average vector. (This used to multiply the rows by a single
+# number, so 'most relevant' was the article with the largest single coordinate.)
+cluster_cmp_avg = {cid: final_cluster_doc_term_mat_rows[cid] @ avg_centroid for cid in group_centroids.keys()}
 
 get_relevant_idx = lambda x: np.where(cluster_cmp_avg[x] == cluster_cmp_avg[x].max())
 cluster_most_relevant = {
@@ -719,4 +767,4 @@ print("Clustering process completed.")
 
 # After all cluster processing is complete
 output_clusters_for_review(config, final_cluster_names, centroids_infreq_top_terms, cluster_exemplars, dict(final_coherence_scores),
-                           final_cluster_titles, sample_titles)
+                           final_cluster_titles, sample_titles, peripheral_titles, criteria_names, criteria_coverage)

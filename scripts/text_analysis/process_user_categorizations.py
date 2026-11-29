@@ -69,9 +69,23 @@ def load_categorized_data(file_path: str) -> pd.DataFrame:
     
     return data
 
+PREFILL_COLUMNS = ['prefill', 'prefill_source', 'reason']  # written by step 04; not carried into the outputs
+
+def report_prefill_accuracy(data: pd.DataFrame):
+    """How often your K/D differs from the pre-fill, overall and by where the pre-fill came from."""
+    if not {'prefill', 'prefill_source'} <= set(data.columns):
+        return  # sheet from an older run
+    prefill = data['prefill'].fillna('').astype(str).str.strip().str.upper()
+    changed = prefill != data['user_judgment']
+    print(f"You changed {changed.sum()} of {len(data)} pre-filled judgments ({changed.mean():.1%}).")
+    for source, group in data.assign(changed=changed).groupby('prefill_source'):
+        print(f"  pre-filled from {source}: {int(group['changed'].sum())} of {len(group)} changed "
+              f"({group['changed'].mean():.1%})")
+    print("  (Use this to decide how much to trust the pre-fills next time. 'classifier' rows are the ones to watch.)")
+
 def process_dropped_entries(data: pd.DataFrame, output_file: str):
     """Process and save dropped entries."""
-    dropped = data[data['user_judgment'] == 'D'].copy()
+    dropped = data[data['user_judgment'] == 'D'].drop(columns=PREFILL_COLUMNS, errors='ignore').copy()
     dropped['removal_reason'] = 'Irrelevant'
     n_new = len(dropped)
     
@@ -105,7 +119,7 @@ def version_preprocessed_data(config: dict):
 
 def process_kept_entries(data: pd.DataFrame, reset_for_pipeline: bool, columns_to_keep: List[str], config: dict):
     """Process and save kept entries based on reset_for_pipeline configuration."""
-    kept = data[data['user_judgment'] == 'K'].copy()
+    kept = data[data['user_judgment'] == 'K'].drop(columns=PREFILL_COLUMNS, errors='ignore').copy()
     
     if reset_for_pipeline:
         # Version the existing preprocessed_data.csv
@@ -134,6 +148,7 @@ config = load_user_config()
 # Load categorized data
 categorized_data_file = normalize_path(config.get('categorized_data_file', 'data/text_analysis/categorized_articles.csv'))
 categorized_data = load_categorized_data(categorized_data_file)
+report_prefill_accuracy(categorized_data)
 
 # Process dropped entries
 removal_log_file = normalize_path(config.get('removal_log_file', 'data/text_removal_log.csv'))

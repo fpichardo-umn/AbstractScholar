@@ -11,6 +11,8 @@ lsh_thresh: 0.5
 lsh_num_perm: 200
 auto_retrieval_log: ./data/logs/auto_retrieval.txt
 api_cache_dir: ./data/api_cache
+fetch_references: True
+references_file: ./data/references.json
 manual_retrieval_csv: ./data/search_processing/manual_data_retrieval.csv
 duplicates_review_csv: ./data/search_processing/duplicates_review.csv
 min_length: 100
@@ -42,6 +44,12 @@ edist_abstract_pickle: ./data/text_analysis/large_files/edist.pickle
 group_iterations: 10
 kmeans_sim: bic
 random_seed: 42
+use_citations: True
+citation_weight: 0.3
+min_citation_coverage: 0.2
+cut_k_range: 1.5, 3
+drop_threshold: 0.10
+relevant_threshold: 0.5
 categorized_data_file: ./data/text_analysis/categorized_articles.csv
 removal_log_file: ./data/text_removal_log.csv
 preprocessed_data_file: ./data/preprocessed_data.csv
@@ -50,6 +58,9 @@ reset_for_pipeline: true
 text_review_clusters_csv:./data/text_review_clusters.csv
 use_search_query: True
 search_query_file: ./search_query.txt
+citation_candidates_csv: ./data/text_analysis/citation_candidates.csv
+min_candidate_citers: 2
+max_candidates: 200
 clustered_core_data_txt: ./data/text_core/clustered_data.txt
 extract_idx_file: ./data/extract_idx.txt
 citation_analysis_output: ./data/search_core/citation_analysis_results.csv

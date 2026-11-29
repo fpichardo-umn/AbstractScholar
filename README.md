@@ -170,6 +170,17 @@ Edit `user_config.txt` (plain text, `key: value` per line) to configure key aspe
   - `num_groupings_small` / `num_groupings_large`: ensemble rounds for fewer / at least 500 articles
   - `k_n_init` (default 10): k-means restarts per ensemble run
   - `group_iterations`, `kmeans_init`, `kmeans_sim`: choice of the base number of clusters
+  - `cut_k_range` (default `1.5, 3`): the final clusters are the most stable average-linkage cut with between 1.5x and 3x the base number of groups. Raise both numbers for finer clusters, lower them for coarser ones.
+- Pre-fill thresholds (step 4)
+  - `drop_threshold` (default 0.10): articles whose calibrated P(relevant) is below this are pre-filled D; everything else K. Step 4 prints a table of held-out recall at several thresholds to help you choose.
+  - `relevant_threshold` (default 0.5): from this P(relevant) up, the category is Relevant rather than Borderline (both are pre-filled K)
+
+**Citations**
+- `fetch_references` (default True) and `references_file` (default `./data/references.json`): `final_qc_preproc.py` saves each article's reference list from Crossref here
+- `use_citations` (default True): use the reference lists in clustering and label spreading
+- `citation_weight` (default 0.3): share of the clustering runs that cluster by citations instead of text
+- `min_citation_coverage` (default 0.2): skip the citation view if fewer than this share of articles have citation links
+- `citation_candidates_csv`, `min_candidate_citers` (default 2), `max_candidates` (default 200): settings for `citation_candidates.py`
 
 **Optional Features**
 - Search query integration (`use_search_query`, reads `search_query.txt`): articles the classifier scores as Irrelevant, but whose title/journal/abstract/keywords satisfy the full boolean query (every AND-block matched by at least one OR-term, `*` wildcards supported), are pre-filled K instead of D
@@ -201,6 +212,7 @@ Run in this order:
    - Applies any year/DOI decisions from the duplicate-resolution sheet (the `Decision` column: R remove, A add)
    - Entries flagged as hollow (very little abstract content, and none recovered since) are **not removed on the first run**. They are written to `hollow_review.csv` pre-filled `R`. Change any you want to keep to `K`, then run `final_qc_preproc.py` again to apply it. Every row must be R or K, otherwise nothing is removed. The sheet is then renamed `hollow_review_applied.csv`.
    - Removes grey literature, then flags remaining quality issues (short abstract, year out of range, language, missing DOI) in the `needs_review` column of `preprocessed_data.csv`
+   - Collects each article's reference list from Crossref into `references.json` (used by the citation features in phase 2). It uses the same cached request as `data_retrieval.py`, so articles already looked up there cost nothing; the rest take one request each the first time, then come from the cache.
 
 ### Phase 2: Text Analysis (`scripts/text_analysis/`)
 
@@ -210,15 +222,30 @@ Run in this order:
    - TF-IDF + LSA text preprocessing
 2. `cluster_graph.py`
    - Topic clustering. Prints how many of the ensemble's clustering runs were informative; runs where nearly everything is noise or in one cluster are skipped.
+   - Each clustering run uses its own number of clusters (0.5x to 2x the base k), so the co-assignment distances reflect structure at several scales.
+   - If reference lists exist, about 30% of the runs (`citation_weight`) cluster articles by what they cite: shared references and direct citations. Articles without citation data sit those runs out, so for them only the text runs count. Clusters will differ from runs without citations.
+   - Clusters come from average-linkage clustering of the co-assignment distances (evidence accumulation clustering): groups merge only while their members were, on average, clustered together often enough, so one bridging article can't fuse two topics. The cut is the most stable one within `cut_k_range`. In synthetic tests this replaced a method that left about half the articles solo with one that leaves about 5% solo while keeping clusters mostly pure (about 5% of articles in the wrong cluster).
 3. `define_clusters.py`
-   - Review `text_review_clusters.csv`, marking clusters as Relevant (R), Irrelevant (I), or Borderline (B). Each row shows the cluster's size, top terms, an exemplar title, up to 5 more sample titles, and a coherence score (merged clusters are scored on the same scale as the others).
+   - Review `text_review_clusters.csv`, marking clusters as Relevant (R), Irrelevant (I), or Borderline (B). Each row shows the cluster's size, top terms, an exemplar title, up to 5 more sample titles (the most central ones, closest first), up to 2 peripheral titles (the least typical members, so a cluster that is impure at the edges doesn't look clean), and a coherence score (merged clusters are scored on the same scale as the others). The script also prints how many articles the clusters on the sheet cover; the rest are predicted by the classifiers in step 4 without your review.
+   - Leave a cluster blank to skip it. Anything other than R, I, or B makes step 4 stop and list the cells.
+   - If `use_search_query` is on, each AND-block of your query is an inclusion criterion (C1, C2, ...). The sheet has one column per criterion showing the share of the cluster's articles that match its terms. For a cluster you mark I or B, you can type the criteria it fails in the `fails` column (e.g. `3` or `1, 3`). That is optional, but it is what lets step 4 learn each criterion separately; a criterion no cluster is marked as failing is not modelled.
 4. `train_article_group.py`
    - Trains the relevance classifier; review `categorized_articles.csv`, marking articles Keep (K) or Drop (D)
-   - Pre-filled judgments: Relevant -> K, Irrelevant -> D, Borderline -> K if the classifiers rate Relevant at least as likely as Irrelevant, otherwise D (the script prints how many Borderline articles got K)
+   - All models (classifiers, label spreading, weakest criterion) are combined by a small logistic regression with non-negative weights ("stacking"), trained on how well each model predicted held-out clusters. The result, `final_score`, is a calibrated P(relevant). The script prints each model's weight.
+   - Pre-filled judgments: articles in clusters you marked R -> K and in clusters you marked I -> D (your own label). All other articles: D only if P(relevant) is below `drop_threshold` (category Irrelevant); otherwise K (Borderline or Relevant). D is pre-filled only when the models are confident, because dropping a relevant paper costs more than reading an irrelevant one. The script prints how many articles were pre-filled from each source.
+   - It also prints a table for the held-out R/I clusters: at each candidate threshold, the share of relevant articles kept (recall), the share of irrelevant ones pre-filled D, and a calibration check. Use it to set `drop_threshold`.
+   - The sheet's `prefill` and `prefill_source` columns record the original pre-fill; don't edit them (step 5 uses them). Edit `user_judgment` only.
+   - The models are trained and calibrated on the clusters you reviewed. Expect to change more of the `classifier` pre-fills than the cluster-label ones, especially for solo articles and articles in clusters that were not on the review sheet.
+   - Besides the five classifiers, your cluster labels are spread over a graph of the articles (each linked to the articles step 2 most often clustered it with, plus direct citations). It is validated exactly like the classifiers and the stacker decides its weight, so it only gets a large say if it predicts held-out clusters well.
+   - With criteria and `fails` entries, each criterion gets its own model, and the article's weakest criterion is one of the stacker's inputs. The sheet shows the per-criterion probabilities (`C1_prob`, ...) and a `reason` column, e.g. `models: Irrelevant (P relevant 0.06); weakest criterion C3 (cocaine, substance, ...): 0.12`.
    - The printed accuracy/F1 come from cross-validation that holds out whole clusters, i.e. how well the classifiers do on clusters they weren't trained on. That is the situation for the articles you didn't label, so treat these numbers as a guide to how much to trust the pre-filled K/D.
 5. `process_user_categorizations.py`
+   - Prints how often you changed the pre-fills, overall and by source (cluster label vs classifier), so you know how much to trust them next time
    - Applies your final decisions and writes a new versioned `preprocessed_data_vN.csv`
    - Every row in `categorized_articles.csv` must be marked K or D (lowercase is accepted). If any are blank or mistyped, the script lists them and stops without writing anything.
+6. `citation_candidates.py` (optional)
+   - Backward snowballing at almost no cost: lists the DOIs your kept articles cite that aren't in your corpus or removal logs, ranked by how many kept articles cite them, and looks the top ones up on Crossref.
+   - Writes `citation_candidates.csv` in the Zotero export format. Screen it as its own search **in a separate copy of the project folder** (phase 1 overwrites `preprocessed_data.csv`), and report those records as coming from citation searching. Forward snowballing (articles citing yours) still needs the snowball extra.
 
 ### Extra: Snowball Search (`scripts/extras/snowball/`)
 
@@ -244,7 +271,7 @@ The `examples/` folder contains:
   - `05_categorized_articles.csv`: final K / D review, with the classifier's `final_score` and `category`
   - `06_hollow_review.csv`: hollow-entry review as first written (pre-filled R)
 
-The sheets `01`–`05` come from an earlier run of the pipeline. A few details differ slightly from what the current scripts write: the column order on `01`/`02`, the extra post-resolution columns on `03`, and on `04` the coherence values (earlier scoring formula) and the missing `Size` and `Sample Titles` columns. The scripts read columns by name, so the order does not matter.
+The sheets `01`–`05` come from an earlier run of the pipeline. A few details differ slightly from what the current scripts write: the column order on `01`/`02`, the extra post-resolution columns on `03`, and on `04` the coherence values (earlier scoring formula) and the missing `Size`, `Sample Titles`, `Peripheral Titles`, criterion and `fails` columns; `05` also lacks the `prefill`, `prefill_source`, `reason` and criterion columns. The scripts read columns by name, so the order does not matter.
 
 ## Citation
 

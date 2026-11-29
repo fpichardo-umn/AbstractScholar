@@ -63,9 +63,9 @@ def clean_text(txt):
         txt = txt.replace(to_remove, ' ')
 
     txt = ' '.join(txt.split())
-    txt = str.encode(txt, 'ascii', 'ignore')
 
-    return str(txt.strip())[2:-2]
+    # (This used to go through str(bytes)[2:-2], which cut off the last character)
+    return txt.encode('ascii', 'ignore').decode('ascii').strip()
 
 
 def clean_column(column):

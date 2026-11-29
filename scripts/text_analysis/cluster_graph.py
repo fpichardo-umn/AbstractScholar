@@ -18,14 +18,23 @@ Description of Method:
 2. **Number of clusters (k)**: Several k-selection methods (BIC, smoothed silhouette elbow,
    agreement between methods) are combined to pick a base k.
 3. **Ensemble**: Many clustering runs (k-means, DBSCAN, agglomerative), each on a random
-   subset of features with a little noise added. Runs where (almost) everything lands in one
+   subset of features with a little noise added, and each with its own number of clusters
+   (0.5x to 2x the base k), so the result reflects structure at several scales. Runs where (almost) everything lands in one
    cluster, or (almost) everything is DBSCAN noise, carry no information and are skipped.
-4. **Co-assignment distance**: For each pair of articles, the fraction of runs that put them
-   in DIFFERENT clusters (0 = always together, 1 = never together).
-5. **Graph Construction**: Articles are nodes; pairs with a distance below a threshold are edges.
-   The threshold is tuned for a reasonable number and size of clusters.
-6. **Cluster Identification**: Connected components with more than one article are clusters.
-   Articles left alone are 'solo' (cluster 999); solos close to a cluster centroid are reassigned.
+   **Citation view**: if final_qc_preproc.py collected reference lists, some extra runs cluster
+   the articles by what they cite (shared references and direct citations). citation_weight
+   (default 0.3) is the share of runs that use citations. Articles without citation data sit
+   those runs out instead of counting as unlike everyone.
+4. **Co-assignment distance**: For each pair of articles, the fraction of the runs they both
+   took part in that put them in DIFFERENT clusters (0 = always together, 1 = never together).
+5. **Clusters**: average-linkage clustering of the co-assignment distances (evidence
+   accumulation clustering, Fred & Jain 2005). Groups merge only while their members were, on
+   average, clustered together often enough, so one bridging article can't fuse two topics. The
+   cut is the most stable one (the number of groups that survives the widest range of distance
+   thresholds) among cut_k_range (default 1.5x to 3x the base k) groups. This replaces connected
+   components with a tuned threshold, which in testing left about half the articles solo.
+6. **Solos**: groups of one article are 'solo' (cluster 999); solos close to a cluster centroid
+   are reassigned.
 7. **Output**: Clusters are sorted by size and their titles written to a text file.
 
 Created on Sat Apr 14 15:19:05 2018
@@ -49,8 +58,11 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import distance
 from scipy.interpolate import UnivariateSpline
-from scipy.special import expit
+from scipy.cluster.hierarchy import linkage, fcluster
+from scipy.spatial.distance import squareform
 from sklearn.cluster import KMeans, DBSCAN, AgglomerativeClustering
+from sklearn.decomposition import TruncatedSVD
+from sklearn.preprocessing import Normalizer
 from sklearn.metrics.cluster import silhouette_score, calinski_harabasz_score
 from sklearn.neighbors import NearestNeighbors
 from sklearn.metrics import adjusted_rand_score
@@ -190,14 +202,22 @@ def determine_best_k_smooth_elbow(doc_term_mat_xfm, kmeans_init, min_k=2, max_k=
     x = np.array(k_range)
     y = np.array(silhouette_scores)
     
-    spline = UnivariateSpline(x, y, s=0.5)
+    if len(x) < 4:
+        return int(x[np.argmax(y)])  # too few points to smooth
+
+    # Smoothing factor relative to how much the silhouette actually varies. (A fixed s=0.5 was
+    # far larger than the variation in silhouette values, so the 'spline' was just a cubic fit.)
+    spline = UnivariateSpline(x, y, s=0.1 * np.sum((y - y.mean()) ** 2))
     x_smooth = np.linspace(x.min(), x.max(), 100)
     y_smooth = spline(x_smooth)
 
     kneedle = KneeLocator(x_smooth, y_smooth, S=1.0, curve='concave', direction='increasing')
-    elbow_point = round(kneedle.elbow)
-
-    return elbow_point
+    if kneedle.elbow is None:
+        # No elbow (e.g. silhouette only falls as k grows): use the k with the best silhouette.
+        # (round(None) used to crash here.)
+        return int(x[np.argmax(y)])
+    
+    return round(kneedle.elbow)
 
 def determine_best_k_consensus(doc_term_mat_xfm, kmeans_init):
     n_samples = doc_term_mat_xfm.shape[0]
@@ -305,7 +325,9 @@ def estimate_dbscan_eps(X, min_samples):
 def group_abstracts_ensemble(doc_term_mat_xfm, best_k, num_groupings, kmeans_init, k_n_init):
     """
     Run `num_groupings` rounds of k-means, DBSCAN and agglomerative clustering, each round on
-    a random 65% of the LSA features plus a little noise.
+    a random 65% of the LSA features plus a little noise. Each round picks its own number of
+    clusters between 0.5x and 2x best_k (k-means and agglomerative), so articles that stay
+    together across granularities end up closest.
 
     Returns:
         np.ndarray (n_runs x n_articles): one row of cluster labels per informative run.
@@ -327,17 +349,19 @@ def group_abstracts_ensemble(doc_term_mat_xfm, best_k, num_groupings, kmeans_ini
         X = doc_term_mat_xfm[:, feature_mask]
         X = X + np.random.normal(0, 0.01, size=X.shape)
 
+        # This round's number of clusters: 0.5x to 2x best_k
+        k_round = int(np.clip(round(best_k * 2 ** np.random.uniform(-1, 1)), 2, n_articles // 2))
+        
         # K-means
-        kmeans_labels = KMeans(n_clusters=best_k, init=kmeans_init, n_init=k_n_init).fit(X).labels_
+        kmeans_labels = KMeans(n_clusters=k_round, init=kmeans_init, n_init=k_n_init).fit(X).labels_
         
         # DBSCAN, varying min_samples (2-6) and eps
         min_samples = (a % 5) + 2
         eps = estimate_dbscan_eps(X, min_samples) * eps_scale[(a // 5) % len(eps_scale)]
         dbscan_labels = DBSCAN(eps=eps, min_samples=min_samples).fit(X).labels_
         
-        # Agglomerative, varying linkage and n_clusters (80%-120% of best_k)
-        n_clusters = max(2, int(best_k * (0.8 + 0.4 * (a / num_groupings))))
-        agg_labels = AgglomerativeClustering(n_clusters=n_clusters, linkage=linkages[a % len(linkages)]).fit(X).labels_
+        # Agglomerative, alternating linkage
+        agg_labels = AgglomerativeClustering(n_clusters=k_round, linkage=linkages[a % len(linkages)]).fit(X).labels_
         
         for name, labels in [('kmeans', kmeans_labels), ('dbscan', dbscan_labels), ('agglomerative', agg_labels)]:
             if is_degenerate(labels):
@@ -353,10 +377,71 @@ def group_abstracts_ensemble(doc_term_mat_xfm, best_k, num_groupings, kmeans_ini
     return np.array(label_runs)
 
 
+ABSTAIN = -1  # label for articles that sit out a clustering run (no citation data in a citation run)
+
+
+def citation_vectors(X_cit, n_components=50, random_state=42):
+    """
+    Citation matrix -> one unit-length vector per article that shares at least one reference
+    or citation link with another article (TF-IDF weighting, so a reference everyone cites
+    counts less, then reduced to at most `n_components` dimensions).
+
+    Returns:
+        (vectors for those articles, their row numbers)
+    """
+    from sklearn.feature_extraction.text import TfidfTransformer
+    participants = np.where(np.asarray(X_cit.sum(axis=1)).ravel() > 0)[0]
+    if len(participants) < 3:
+        return np.zeros((len(participants), 1)), participants
+    X = TfidfTransformer().fit_transform(X_cit[participants])
+    n_comp = min(n_components, min(X.shape) - 1)
+    X = TruncatedSVD(n_comp, random_state=random_state).fit_transform(X) if n_comp >= 2 else X.toarray()
+    return Normalizer().fit_transform(X), participants
+
+
+def group_citations_ensemble(cit_vectors, participants, n_articles, n_runs, best_k, kmeans_init, k_n_init):
+    """
+    `n_runs` clustering runs (alternating k-means and agglomerative) on the citation vectors,
+    each on a random 65% of the dimensions plus a little noise and its own number of clusters
+    (0.5x to 2x), like the text runs.
+    Articles without citation data get ABSTAIN: they don't count for or against anyone.
+
+    Returns:
+        np.ndarray (runs x n_articles) of labels; degenerate runs are skipped.
+    """
+    n_part = len(participants)
+    k = max(2, min(int(round(best_k * n_part / n_articles)), n_part - 1))
+    linkages = ['ward', 'complete']
+    runs, skipped, attempts = [], 0, 0
+    while len(runs) < n_runs and attempts < 3 * n_runs:
+        feature_mask = np.random.random(cit_vectors.shape[1]) < 0.65
+        if feature_mask.sum() < 2:
+            feature_mask[:] = True
+        X = cit_vectors[:, feature_mask]
+        X = X + np.random.normal(0, 0.01, size=X.shape)
+        k_round = int(np.clip(round(k * 2 ** np.random.uniform(-1, 1)), 2, n_part - 1))
+        if attempts % 2 == 0:
+            labels = KMeans(n_clusters=k_round, init=kmeans_init, n_init=k_n_init).fit(X).labels_
+        else:
+            labels = AgglomerativeClustering(n_clusters=k_round, linkage=linkages[(attempts // 2) % 2]).fit(X).labels_
+        attempts += 1
+        if is_degenerate(labels):
+            skipped += 1
+            continue
+        full = np.full(n_articles, ABSTAIN)
+        full[participants] = labels
+        runs.append(full)
+    print(f"Citation runs: {len(runs)} informative (base k={k}), {skipped} skipped as degenerate.")
+    return np.array(runs, dtype=int).reshape(-1, n_articles)
+
+
 def gen_edist_matrix(label_runs):
     """
-    Co-assignment distance: for each pair of articles, the fraction of clustering runs that
-    put them in different clusters (0 = always together, 1 = never together).
+    Co-assignment distance: for each pair of articles, the fraction of the clustering runs they
+    both took part in that put them in different clusters (0 = always together, 1 = never together).
+
+    Every article takes part in every text run. In citation runs, articles without citation data
+    abstain (label ABSTAIN), so for them the distance comes from the text runs alone.
 
     This is the normalized Hamming distance between the articles' label sequences. It replaces
     the Levenshtein distance between label strings: every article's string had the same length,
@@ -365,59 +450,77 @@ def gen_edist_matrix(label_runs):
     looked identical.)
 
     Args:
-        label_runs (np.ndarray): n_runs x n_articles labels from group_abstracts_ensemble.
+        label_runs (np.ndarray): n_runs x n_articles labels.
 
     Returns:
         numpy.ndarray: n_articles x n_articles distance matrix.
     """
     n_runs, n_articles = label_runs.shape
-    edist = np.zeros((n_articles, n_articles), dtype=np.float32)
+    disagree = np.zeros((n_articles, n_articles), dtype=np.float32)
+    voted = np.zeros((n_articles, n_articles), dtype=np.float32)
     for labels in label_runs:
-        edist += labels[:, None] != labels[None, :]
-    edist /= n_runs
-    return edist
+        votes = labels != ABSTAIN
+        if votes.all():
+            disagree += labels[:, None] != labels[None, :]
+            voted += 1
+        else:
+            both = votes[:, None] & votes[None, :]
+            disagree += (labels[:, None] != labels[None, :]) & both
+            voted += both
+    return disagree / np.maximum(voted, 1)
 
 
-def components_below(edist, max_edist):
+def average_linkage_clusters(edist, best_k, k_range=(1.5, 3.0)):
     """
-    Groups of articles connected by distances below max_edist (connected components).
-    Returns a list of index arrays, one per group, including single-article groups.
-    """
-    close = edist < max_edist
-    np.fill_diagonal(close, False)
-    n_groups, group_of = connected_components(csr_matrix(close), directed=False)
-    return [np.where(group_of == g)[0] for g in range(n_groups)]
-
-
-def cluster_graphs(edist, max_edist):
-    """
-    Cluster graphs based on the distance matrix and maximum distance threshold.
-
-    Args:
-        edist (numpy.ndarray): The distance matrix.
-        max_edist (float): The maximum distance threshold.
+    Cut the co-assignment distances with average linkage (evidence accumulation clustering,
+    Fred & Jain 2005). Average linkage merges two groups only while their members were, on
+    average, clustered together often enough, so a single bridging article can't fuse two topics
+    (connected components could). The number of groups is the most stable cut, i.e. the one that
+    survives the widest range of distance thresholds, among best_k * k_range[0] .. best_k * k_range[1]
+    groups (solos count as groups). The range leans fine: in testing, coarser cuts fused
+    neighbouring topics more often, and a fused cluster mixes relevant and irrelevant articles.
 
     Returns:
-        tuple: A tuple containing the following:
-            - list: clusters (networkx subgraphs with more than one article), largest first.
-            - list: solo article indices (no distance below the threshold).
-            - networkx.Graph: graph of the strong connections.
-    
-    (Pairs at distance exactly 0, i.e. always clustered together, are now edges too.
-    nx.from_numpy_array skips zero entries, so those pairs used to be left unconnected.)
+        (group label per article, cut distance, number of groups including solos)
     """
-    close = np.triu(edist < max_edist, k=1)
-    rows, cols = np.nonzero(close)
-    
+    n = edist.shape[0]
+    d = (edist.astype(np.float64) + edist.T.astype(np.float64)) / 2
+    np.fill_diagonal(d, 0)
+    Z = linkage(squareform(d, checks=False), method='average')
+    heights = Z[:, 2]
+    k_lo = min(n - 1, max(2, int(round(best_k * k_range[0]))))
+    k_hi = max(k_lo, min(n - 1, int(round(best_k * k_range[1]))))
+    ks = np.arange(k_lo, k_hi + 1)
+    # k groups = stop after n-k merges, so the cut lies between merge heights n-k-1 and n-k
+    lifetimes = heights[n - ks] - heights[n - ks - 1]
+    k = int(ks[np.argmax(lifetimes)])
+    cut = (heights[n - k - 1] + heights[n - k]) / 2
+    labels = fcluster(Z, t=cut, criterion='distance') - 1
+    return labels, float(cut), k
+
+
+def clusters_from_labels(edist, labels, cut):
+    """
+    networkx graphs for the groups with 2+ articles (largest first), the solo articles, and the
+    graph of within-group pairs closer than the cut (used for the clustering coefficient in step 03).
+    """
     G_strong = nx.Graph()
-    G_strong.add_weighted_edges_from(zip(rows.tolist(), cols.tolist(), edist[rows, cols].tolist()))
-    
-    clusters = [G_strong.subgraph(nodes) for nodes in nx.connected_components(G_strong)]
-    clusters = sorted(clusters, key=len, reverse=True)
-    
-    solo = [node for node in range(edist.shape[0]) if node not in G_strong]
-    
-    return clusters, solo, G_strong
+    clusters, solo = [], []
+    for lab in np.unique(labels):
+        members = np.where(labels == lab)[0]
+        if len(members) < 2:
+            solo.extend(members.tolist())
+            continue
+        sub = edist[np.ix_(members, members)]
+        r, c = np.nonzero(np.triu(sub < cut, k=1))
+        g = nx.Graph()
+        g.add_nodes_from(members.tolist())
+        g.add_weighted_edges_from(zip(members[r].tolist(), members[c].tolist(), sub[r, c].tolist()))
+        G_strong.add_nodes_from(g.nodes())
+        G_strong.add_edges_from(g.edges(data=True))
+        clusters.append(g)
+    clusters.sort(key=len, reverse=True)
+    return clusters, sorted(solo), G_strong
 
 
 def assign_clusters_to_data(data, clusters, solo):
@@ -456,109 +559,6 @@ def write_cluster_titles(data, clusters, cluster_titles_txt):
                 f.write(val)
                 f.write('\n')
             f.write('\n\n')
-
-
-def adaptive_threshold(edist_matrix, percentile=1):
-    # Flatten the matrix and filter out 1s and 0s
-    filtered_edist_matrix = edist_matrix[(edist_matrix != 1) & (edist_matrix != 0)]
-    
-    # Check if the filtered array is not empty to avoid errors
-    if filtered_edist_matrix.size == 0:
-        raise ValueError("No valid elements left after filtering out 1s and 0s.")
-    
-    # Use a percentile of the edit distances as the threshold
-    return np.percentile(filtered_edist_matrix, percentile)
-
-
-def calculate_adaptive_threshold(n_samples, best_k, num_groupings):
-    # Base percentile calculation
-    if n_samples <= 1:
-        base_percentile = 40  # Default value for edge cases
-    else:
-        log_log_n = np.log(np.log(n_samples))
-        base_percentile = expit(log_log_n) * 100
-    
-    # Adjust for best_k
-    k_factor = np.log(best_k) / np.log(n_samples)
-    k_adjustment = k_factor * 15  # Scale factor, can be adjusted
-    
-    # Adjust for num_groupings
-    grouping_factor = np.log(num_groupings) / np.log(50)  # Assuming 50 as a reference point
-    grouping_adjustment = grouping_factor * 2.5  # Scale factor, can be adjusted
-    
-    # Combine adjustments
-    adjusted_percentile = base_percentile + k_adjustment + grouping_adjustment
-    
-    # Ensure the percentile stays within reasonable bounds
-    final_percentile = np.clip(adjusted_percentile, 0.5, 99.5)
-    
-    return 100 - final_percentile  # Invert for use with adaptive_threshold
-
-
-def optimize_max_edist(edist, initial_max_edist, data_percentile, data_size):
-    """
-    Try a range of distance thresholds and keep the one with the best cluster count/size score.
-    Candidates are scored with fast connected components; the networkx graphs are only built
-    for the chosen threshold.
-    """
-    # Generate a range of max_edist values to test
-    # Flatten the matrix and filter out 1s and 0s
-    filtered_edist = edist[(edist != 1) & (edist != 0)]
-    range_val = np.quantile(filtered_edist, data_percentile/(np.e*100))
-    max_edist_range = np.arange(
-                                np.max([0.05, initial_max_edist - range_val]), 
-                                np.min([1 - 0.05, initial_max_edist + range_val/3]), 
-                                0.025) # usually want lower values
-    
-    best_score = float('-inf')
-    best_max_edist = None
-    
-    max_cluster_size = data_size ** 0.6  # Maximum cluster size
-    ideal_cluster_size = data_size / np.log(data_size)  # Target average cluster size
-    cluster_num_required = np.log(data_size/2)
-
-    for test_max_edist in max_edist_range:
-        groups = components_below(edist, test_max_edist)
-        cluster_sizes = [len(g) for g in groups if len(g) > 1]
-        num_solo = sum(1 for g in groups if len(g) == 1)
-        
-        # Require reasonable number of clusters
-        len_clusters = len(cluster_sizes)
-        if len_clusters < cluster_num_required:
-            continue
-        
-        # Penalize no solo articles (usually a single cluster)
-        len_solo = num_solo*2 if num_solo > 0 else len_clusters
-        
-        # Penalize oversized clusters
-        oversize_penalty = sum(max(0, size - max_cluster_size)**2 for size in cluster_sizes)
-        
-        # Penalize deviation from ideal size
-        size_variance_penalty = sum((size - ideal_cluster_size)**2 for size in cluster_sizes) / len_clusters
-        
-        # Combine penalties
-        size_penalty = (oversize_penalty * 10) + size_variance_penalty  # Weigh oversize penalty more heavily
-        
-        # Calculate score: prioritize number of clusters, penalize size variance, then minimize solo articles
-        score = len_clusters * np.e - size_penalty - len_solo
-        
-        if score > best_score:
-            best_score = score
-            best_max_edist = test_max_edist
-
-    if best_max_edist is None:
-        # No tested value produced enough clusters; fall back to the initial threshold
-        print("Warning: no max_edist in the search range met the cluster-count requirement; "
-              f"using the initial value {initial_max_edist:.3f}.")
-        best_max_edist = initial_max_edist
-
-    best_clusters, best_solo, best_G_strong = cluster_graphs(edist, best_max_edist)
-
-    print(f"Optimized max_edist: {best_max_edist}")
-    print(f"Number of clusters: {len(best_clusters)}")
-    print(f"Number of solo articles: {len(best_solo)}")
-    
-    return best_clusters, best_solo, best_G_strong, best_max_edist
 
 
 def reassign_solos(data, doc_term_mat_xfm, clusters, solo, G_strong, member_quantile=0.9):
@@ -644,6 +644,9 @@ clusters_pickle_filename = normalize_path(config.get('clusters_pickle', './data/
 
 # Load preprocessed abstract data
 latent_sa, doc_term_mat_xfm, terms = load_from_pickle(preprocess_pickle_filename)
+if doc_term_mat_xfm.shape[0] != data.shape[0]:
+    raise ValueError(f"The step 01 output has {doc_term_mat_xfm.shape[0]} articles but the data file has "
+                     f"{data.shape[0]}. The data changed since step 01 ran: rerun step 01.")
 
 # Get best k
 initial_best_k = determine_best_k_master(doc_term_mat_xfm, group_iterations, kmeans_init, kmeans_sim)
@@ -654,14 +657,36 @@ print(f"k used for the ensemble: {best_k}")
 # Cluster the abstracts many times (ensemble)
 label_runs = group_abstracts_ensemble(doc_term_mat_xfm, best_k, num_groupings, kmeans_init, k_n_init)
 
+# Citation view: extra runs that cluster articles by what they cite
+refs_by_doi = load_references(config)
+if refs_by_doi is not None:
+    citation_weight = min(max(float(config.get('citation_weight', 0.3)), 0.0), 0.9)
+    X_cit, direct_edges, n_with_refs = citation_structure(data, refs_by_doi)
+    cit_vectors, participants = citation_vectors(X_cit, random_state=random_seed)
+    coverage = len(participants) / data.shape[0]
+    print(f"Citation view: {n_with_refs} articles have reference lists; {len(participants)} ({coverage:.0%}) share "
+          f"a reference or a citation link with another article ({len(direct_edges)} direct citations).")
+    min_coverage = float(config.get('min_citation_coverage', 0.2))
+    if coverage < min_coverage or len(participants) < 10:
+        print(f"  Too few articles with citation links (min_citation_coverage: {min_coverage}); citation view skipped.")
+    elif citation_weight > 0:
+        n_cit_runs = int(round(citation_weight * len(label_runs) / (1 - citation_weight)))
+        cit_runs = group_citations_ensemble(cit_vectors, participants, data.shape[0], n_cit_runs,
+                                            best_k, kmeans_init, k_n_init)
+        if len(cit_runs):
+            label_runs = np.vstack([label_runs, cit_runs])
+
 # Calc and save the co-assignment distance matrix
 edist = gen_edist_matrix(label_runs)
 save_to_pickle(edist, edist_abstract_pickle_filename)
 
-# Cluster Graphs
-data_percentile = calculate_adaptive_threshold(data.shape[0], best_k, num_groupings)
-initial_max_edist = adaptive_threshold(edist, data_percentile)
-clusters, solo, G_strong, optimized_max_edist = optimize_max_edist(edist, initial_max_edist, data_percentile, data.shape[0])
+# Clusters: average-linkage cut of the co-assignment distances
+cut_k_range = tuple(float(x) for x in config.get('cut_k_range', '1.5, 3').split(','))
+group_labels, cut_distance, n_groups = average_linkage_clusters(edist, best_k, cut_k_range)
+clusters, solo, G_strong = clusters_from_labels(edist, group_labels, cut_distance)
+print(f"Average-linkage cut at distance {cut_distance:.2f} (the most stable cut between "
+      f"{cut_k_range[0]}x and {cut_k_range[1]}x the base k): {len(clusters)} clusters, {len(solo)} solo articles.")
+print("  For finer or coarser clusters, change cut_k_range in user_config.txt.")
 
 # Assign clusters to data
 assign_clusters_to_data(data, clusters, solo)
